@@ -1,7 +1,7 @@
 # Repository Overview
 This folder contains the code and datasets used in the paper: 
 
-Systematic overexpression reveals a conserved spectrum of harmful and beneficial amino acid homorepeats shaped by evolution.
+Amino acid homorepeats act as buffers to maintain proteostasis and constrain the compatible sequence space of proteomes.
 
 CITE AS: 
 
