@@ -1,0 +1,11 @@
+variant,n_EGFP,n_PolyE,note,R10_EGFP,R10_PolyE,R10_p,R30_EGFP,R30_PolyE,R30_p,R5_bh,R10_bh,R15_bh,R20_bh,R25_bh,R30_bh,R10_per_min,R10_per_min_p,R30_per_min,R30_per_min_p
+"main (double normalisation, 0 % = first image)",16,15,bleach depth >= 50%,23.17,13.46,0.003669,28.12,16.45,0.03445,0.02157,0.01597,0.01597,0.04134,0.06044,0.04134,,,,
+all 35 cells (no bleach-depth exclusion),20,15,,24.04,13.46,0.002851,28.63,16.45,0.03156,0.01319,0.01319,0.01319,0.03078,0.04733,0.03787,,,,
+bleach depth >= 45% instead of 50%,18,15,,22.25,13.46,0.007069,26.33,16.45,0.07351,0.03241,0.03241,0.03241,0.07318,0.1076,0.08821,,,,
+bleach depth >= 55% instead of 50%,13,15,,23.53,13.46,0.005711,30.27,16.45,0.0166,0.02258,0.01713,0.01713,0.03646,0.03818,0.0249,,,,
+0 % = mean of first 3 post-bleach images,16,15,,23.68,12.87,0.0008373,28.68,15.91,0.02303,0.003825,0.003825,0.00499,0.01016,0.02825,0.02764,,,,
+untracked spot ROI,16,15,,22.44,13.33,0.00601,28.12,16.29,0.04591,0.04607,0.01803,0.01803,0.06044,0.06044,0.06044,,,,
+exclude flagged movies,15,12,"EGFP_0005, PolyE_0003, PolyE_0004, PolyE_0008",23.05,12.57,0.005021,27.64,14.73,0.0381,0.03144,0.0203,0.0203,0.04485,0.0603,0.04572,,,,
+reference = unbleached cells in the field,15,15,does not correct the pool removed by the bleach; EGFP_0015 has no other cells,19.89,15.68,0.04211,25.33,20.95,0.2455,0.1239,0.1239,0.1239,0.2377,0.2455,0.2455,,,,
+EGFP movies acquired >= 30 min (n = 7) vs PolyE,7,15,closest in time to the PolyE block,17.18,13.46,0.5349,17.61,16.45,0.9452,1,1,1,1,1,1,,,,
+adjusted for acquisition time (OLS: R ~ group + minutes),16,15,coefficients: PolyE effect in % points; p from t-test,,4.199,0.4062,,9.152,0.312,,,,,,,-0.3421,0.002912,-0.5122,0.01069

@@ -1,0 +1,22 @@
+{
+ "EGFP": {
+  "cell": "EGFP_0009",
+  "image_bleach_correction_factors": [
+   1.0,
+   1.344,
+   1.38,
+   1.425,
+   1.55
+  ]
+ },
+ "PolyE": {
+  "cell": "PolyE_0002",
+  "image_bleach_correction_factors": [
+   1.0,
+   1.406,
+   1.565,
+   1.641,
+   1.894
+  ]
+ }
+}

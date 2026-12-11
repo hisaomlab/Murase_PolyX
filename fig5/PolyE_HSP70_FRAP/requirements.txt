@@ -1,0 +1,12 @@
+# Versions used for the published analysis (Python 3.12.16, macOS).
+# requirements-lock.txt lists every installed package.
+numpy==2.5.4
+scipy==1.18.1
+pandas==3.1.0
+matplotlib==3.11.2
+scikit-image==0.26.0
+cellpose==4.2.1.1
+torch==2.15.0
+# imported only by frap/movies.py (also installed as dependencies of cellpose and matplotlib)
+opencv-python-headless==5.0.0.93
+pillow==13.0.0

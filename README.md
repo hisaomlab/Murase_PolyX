@@ -33,6 +33,10 @@ Omics_analysis/
 
 Datasets and scripts required for the RNA-seq ().
 
+fig5/PolyE_HSP70_FRAP/
+
+Scripts and processed data for the FRAP analysis of Hsp70 foci (see the README in that folder).
+
 # Usage
 The scripts can be opened and executed by python3 in VScode to reproduce the figures and analyses presented in the paper.
 

@@ -1,0 +1,19 @@
+# raw movies (deposited separately) and the image cache written by step 1
+raw_data/
+*.oir
+FRAP_analysis/cache/
+
+# Python and editors
+__pycache__/
+*.pyc
+.venv/
+venv/
+.ipynb_checkpoints/
+.idea/
+.vscode/
+
+# operating systems
+.DS_Store
+._*
+Thumbs.db
+desktop.ini

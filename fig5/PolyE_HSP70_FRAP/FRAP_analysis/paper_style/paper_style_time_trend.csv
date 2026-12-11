@@ -1,0 +1,7 @@
+parameter,group,spearman_rho_vs_time,p
+double_R10s,EGFP,-0.6529,0.006102
+double_R10s,PolyE,-0.3,0.2773
+double_R30s,EGFP,-0.5912,0.01588
+double_R30s,PolyE,-0.175,0.5327
+double_plateau,EGFP,-0.6029,0.01342
+double_plateau,PolyE,-0.2607,0.348
