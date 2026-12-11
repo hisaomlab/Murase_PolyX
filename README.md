@@ -41,6 +41,10 @@ fig5/PolyE_HSP70_FRAP/
 
 Scripts and processed data for the FRAP analysis of Hsp70 foci (see the README in that folder).
 
+fig5/PolyE_thermal_shift_assay/
+
+Data and scripts for the GFP thermal shift assay of EGFP and EGFP-Poly10E (see the README in that folder).
+
 # Usage
 The scripts can be opened and executed by python3 in VScode to reproduce the figures and analyses presented in the paper.
 
