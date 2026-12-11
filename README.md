@@ -33,6 +33,10 @@ Omics_analysis/
 
 Datasets and scripts required for the RNA-seq ().
 
+fig4/poly10-timelapse-analysis/
+
+Scripts for the time-lapse image analysis of yeast cells expressing moxGFP-Poly10X or mScarlet-I-Poly10X (see the README in that folder).
+
 fig5/PolyE_HSP70_FRAP/
 
 Scripts and processed data for the FRAP analysis of Hsp70 foci (see the README in that folder).
