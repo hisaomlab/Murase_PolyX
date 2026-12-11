@@ -2,6 +2,8 @@
 raw_data/
 *.oir
 FRAP_analysis/cache/
+# written by paper_figures.py --preview
+FRAP_analysis/paper_style/_preview_candidates.png
 
 # Python and editors
 __pycache__/

@@ -19,5 +19,5 @@ def raw_movies():
     files = sorted(glob.glob(os.path.join(RAW, '*_LSM.oir')))
     if not files:
         sys.exit(f'No *_LSM.oir movies found in {RAW}\n'
-                 'Set FRAP_RAW_DIR to the folder that holds them, or put them in raw_data/ (see README, "Data").')
+                 'Set FRAP_RAW_DIR to the folder that holds them, or put them in raw_data/ (see README, "From the raw movies").')
     return files
