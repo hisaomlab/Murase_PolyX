@@ -1,0 +1,30 @@
+# Analysis environment: every step except Cellpose segmentation
+#   scripts/01_inventory.py, 01b, 03-11 except 10b_segqc_model_comparison.py, run_pipeline.py and studies/*
+# Versions of the environment used for the published analysis:
+#   Python 3.11.5, macOS 15.5 arm64
+# Install:  conda create -n poly10-analysis python=3.11
+#           conda activate poly10-analysis
+#           pip install -r envs/requirements-analysis.txt
+numpy==2.4.6
+scipy==1.17.1
+pandas==2.2.3
+pyarrow==23.0.1
+scikit-image==0.25.2
+opencv-python==5.0.0.93
+tifffile==2025.2.18
+matplotlib==3.10.0
+pyyaml==6.0.2
+imageio-ffmpeg==0.6.0   # 09_make_movies.py (H.264 encoding with the bundled ffmpeg)
+
+# Also present in the original analysis environment but not imported by any script in this repository
+# (listed for completeness; not needed to run the code):
+#   imageio==2.37.0
+#   seaborn==0.13.2
+#   statsmodels==0.14.4
+#   scikit-learn==1.6.1
+#   lxml==5.3.0
+#   numba==0.61.2
+#   fastremap==1.14.1
+#   opencv-python-headless==4.9.0.80   (second cv2 provider; cv2 was loaded from opencv-python 5.0.0.93)
+#   torch==2.10.0, cellpose==2.2.3     (not used: Cellpose 2.2.3 does not import with NumPy 2.4;
+#                                       segmentation runs in the separate segmentation environment)

@@ -1,0 +1,940 @@
+# =====================================================================
+# Poly10 time-lapse single-cell analysis — pipeline configuration
+# All thresholds / parameters used by scripts/ are recorded here.
+# Values marked [metadata] come from Harmony Index.idx.xml;
+# values marked [chosen] are analysis decisions (rationale in the comments).
+# Before running, set input_root, output_dir, sample_csv and envs.* to your local
+# paths; every other value is the parameter set used for the published analysis.
+# =====================================================================
+project: "Poly10 PolyX time-lapse (Opera Phenix) single-cell analysis"
+
+input_root: "path/to/raw_data"                # folder containing the Harmony export folders (datasets.*.dir).
+                                              #  READ-ONLY. Never written to.
+output_dir: "path/to/output"                  # every output folder (00_inventory/ ... 10_qc/, logs/) is created here
+sample_csv: "path/to/Poly10_Video.csv"        # sample sheet, columns Well, No, Sample, Row, Column (see README.md)
+
+envs:                            # interpreters used by scripts/run_pipeline.py (see envs/*.txt, README.md)
+  # segmentation environment: cellpose 3.1.1.2 / torch 2.4.1 (MPS). Used only by 02_segment_cells.py.
+  # Placeholder: replace with the full path of that environment's python executable.
+  segmentation_python: "path/to/segmentation_env/bin/python"
+  # analysis environment (numpy 2.4, scipy, pandas, scikit-image, opencv, matplotlib, imageio-ffmpeg).
+  # All other steps. "python" = the interpreter on PATH (run_pipeline.py started from the activated
+  # analysis environment); a full path may be given instead.
+  analysis_python: "python"
+
+datasets:
+  GFP:
+    dir: "Poly10_GFP_tIME_SIN__2025-06-06T18_38_39-Measurement 1"
+    fluorophore: "moxGFP"          # fusion protein = moxGFP; the Harmony ChannelName EGFP_* (ex488/em522)
+                                   #  is only the instrument preset name
+    plate_row: 2                   # [metadata] wells 0201-0224 (= B1-B24)
+    # ChannelID -> role. [metadata] ChannelName/ExposureTime verified in 01_inventory
+    channels:
+      bf: 3        # Brightfield, 1.0 s, acquired simultaneously with ch2
+      fl_low: 1    # EGFP_Low    0.04 s  (never saturated in inspected frames)
+      fl_mid: 2    # EGFP_middle 0.10 s
+      fl_high: 4   # EGFP_high   0.50 s  (heavily saturated)
+  RFP:
+    dir: "poly10_RFP_Time_1__2025-06-06T18_57_03-Measurement 1"
+    fluorophore: "mScarlet-I"      # [metadata] ChannelName mSca_*, ex561/em599
+    plate_row: 3                   # [metadata] wells 0301-0324 (= C1-C24)
+    channels:
+      bf: 2        # "Brightfiel", 1.0 s, acquired simultaneously with ch1 (mSca_High)
+                   #  -> contains mScarlet bleed-through (see metadata_summary.md)
+      fl_low: 3    # mSca_low  0.1 s
+      fl_mid: 4    # mSca_mid  0.1 s (higher excitation power than low)
+      fl_high: 1   # mSca_High 0.5 s (heavily saturated)
+
+# Channel used for all primary fluorescence quantification [chosen]:
+# the low-exposure channel is (near) unsaturated over the full time course, so
+# intensities are linear. Mid channel metrics are kept as a sensitivity check.
+quant_channel_role: "fl_low"
+secondary_channel_role: "fl_mid"
+saturation_value: 65535            # [metadata] MaxIntensity
+
+pixel_size_um: 0.18983367649421008 # [metadata] ImageResolutionX (binning 2, 63x NA1.15 water)
+image_size_px: 1080                # [metadata]
+
+sample_roles:                      # from Poly10_Video.csv 'Sample' column
+  empty_well: "None"               # image-verified: no cells present (medium only)
+  no_fp_control: "Vector"          # cells present, no fluorescent protein
+  fp_only_control: "FP"            # fluorescent protein without Poly10X
+
+segmentation:
+  model_type: "cyto3"              # [chosen] SC_100 failed on this BF (see 10b_segqc_model_comparison.py and its
+                                   #  summary in 10_qc/segmentation_qc.md)
+  model_dir: "~/.cellpose/models"  # Cellpose default model cache (cyto3 weights are downloaded there on first use);
+                                   #  informational, not read by the scripts
+  requested_custom_model: "path/to/cellpose_models/SC_100"  # placeholder: custom Cellpose model that was compared
+                                   #  with cyto3 by 10b_segqc_model_comparison.py only (not used by the pipeline,
+                                   #  not distributed)
+  diameter_px: 30                  # [chosen] = model diam_mean -> no rescaling; measured cells ~28 px
+  flow_threshold: 0.4
+  cellprob_threshold: 0.0
+  min_size_px: 15
+  max_size_fraction: 0.4
+  batch_size: 8
+  device_net: "mps"
+  mask_workers: 3                  # CPU processes computing masks from flows (benchmarked: CPU-bound, ~1 core each)
+  mask_threads_per_worker: 1
+  mask_compression: "zlib"
+
+qc:
+  min_cell_area_px: 150            # ~5.4 um^2; smaller objects flagged (debris/tiny buds)
+  max_cell_area_px: 2500           # ~90 um^2; larger objects flagged (merged cells)
+  edge_margin_px: 2                # mask touching image border within margin -> edge_cell
+  low_snr_ratio: 1.5               # cell mean / local background < this -> low_snr (flag only)
+  saturated_pixel_fraction_flag: 0.0   # any saturated pixel in quant channel -> saturated flag
+  confluency_flag: 0.55            # field cell-covered fraction above which segmentation/tracking is flagged
+
+background:
+  ring_inner_px: 3                 # local background annulus around each cell
+  ring_outer_px: 12
+  exclude_dilation_px: 2           # all cell masks dilated by this are excluded from annulus
+  min_ring_pixels: 30              # fewer valid annulus pixels -> bg_unreliable flag, fall back to field bg
+
+# ---------------------------------------------------------------------
+# preprocessing: scripts/01b_preprocess_background.py + scripts/prepro.py (spec §3.1).
+# Empty-well background model and flat-field (illumination) profiles.
+# Results / rationale: 01_preprocessing/preprocessing_report.md
+# ---------------------------------------------------------------------
+preprocessing:
+  roles: ["fl_low", "fl_mid", "fl_high"]  # [spec] fluorescence roles modelled (BF has no background/flat-field model)
+  empty_well_sample: "None"        # [metadata] Poly10_Video.csv Sample value of the image-verified empty wells
+                                   #  (GFP B22,B24; RFP C22,C24; checked against common.load_samples sample_role == empty_well)
+  empty_bg:
+    downsample: 8                  # [spec] 8x8 block mean -> 135x135 grid; averages out per-pixel sCMOS noise/fixed pattern
+    gaussian_sigma_blocks: 1.0     # [chosen] Gaussian sigma on the 135 grid (1 block = 8 px). Tested 0.5/1/2 on GFP: residual vs the
+                                   #  full-res median 4.3-4.4 counts rms in all cases (dominated by per-pixel fixed pattern) -> not critical;
+                                   #  1 block keeps the ~2-count step at the sensor split (row 540) local
+    min_frames_per_timepoint: 3    # [chosen] < 3 usable empty-well frames at a timepoint -> NaN row (a median of 1-2 frames is not robust to debris)
+    max_fill_gap_timepoints: 2     # [chosen] prepro.empty_bg_image(): a NaN timepoint borrows the nearest valid one within 2 tps (30 min);
+                                   #  empty-well background changes by < 1 count per 30 min (see report), farther -> None
+    noise_subsample: 4             # [chosen] noise_sd = 1.4826*MAD(frame - per-pixel median) on every 4th pixel (~290k px; speed only)
+    noise_clip_sd: 5.0             # [chosen] noise_sd = SD of (frame - per-pixel median) after clipping at 5 robust SD (removes
+                                   #  debris / hot pixels; Gaussian noise is essentially unaffected at 5 SD)
+  flatfield:
+    compare_downsample: 8          # [chosen] Background-vs-empty-well correlation on 135x135 block means (suppresses per-pixel fixed pattern)
+    min_r_background: 0.8          # [chosen] a Harmony term ordering is accepted only if Pearson r(Background x Mean, empty-well median) >= 0.8 ...
+    min_r_margin: 0.1              # [chosen] ... and it beats the other (distinct) ordering by >= 0.1 -> the ordering must be unambiguous
+    min_empirical_reliability: 0.5 # [chosen] an empirical reference profile is "informative" only if its Spearman-Brown split-half reliability >= 0.5
+    min_r_fg_disattenuated: 0.8    # [chosen] Harmony Foreground accepted if r(FG, reference)/sqrt(reliability) >= 0.8 for EVERY informative
+                                   #  reference (disattenuation removes the penalty for reference noise; 0.8 = shared variance >= 64 %)
+    accept_unverified_harmony: true  # [chosen] no informative reference -> keep the (ordering-validated) Harmony FG, flagged "not verified"
+    fallback: "empirical_cells"    # [chosen] Harmony FG absent/rejected -> polynomial fit of the same role's cell-pixel profile, else none
+    empirical_min_fit_split_r: 0.9 # [chosen] ... used only if polynomial fits from the two independent well halves correlate >= 0.9
+                                   #  (a correction profile must be reproducible, otherwise it injects noise into mean_bc_ff)
+    sibling_index_xml:             # [metadata] other Harmony measurements whose Index.idx.xml carries FlatfieldProfile entries for
+                                   #  the same channel names, checked when the dataset's own export has none (RFP). Read-only.
+      RFP: "poly10_RFP__2025-06-06T17_45_02-Measurement 1/Images/Index.idx.xml"  # same day, 72 min earlier, same channel names
+    sibling_use: "report_only"     # [chosen] a sibling profile is only compared with this dataset's empty wells (term ordering /
+                                   #  camera) and cell-pixel profiles; it is never used as the flat-field (Harmony estimates the
+                                   #  Foreground from that measurement's own images, which were not validated here)
+    decision_references: ["cells"] # [chosen] only in-focus cell-pixel profiles decide. The empty-well light component is reported but
+                                   #  not used: it mixes out-of-focus medium fluorescence/disk crosstalk with small channel-to-channel
+                                   #  differences of the camera offset pattern (e.g. GFP mid-low = 4 counts with sensor-split banding)
+  empirical:                       # mask-free cell-pixel illumination reference (independent of Harmony)
+    roles: ["fl_low", "fl_mid"]    # [chosen] fl_high excluded: heavily saturated (up to 50 % px in FP wells) -> clipping flattens the profile
+    reference_role_for_unmeasured: "fl_low"  # [chosen] roles without an informative own cell profile (fl_high; fl_mid if unreliable) are
+                                   #  checked against fl_low's (same laser line / light path; fl_low is never saturated)
+    exclude_frames_with_saturation: true  # [chosen] skip whole frames containing any pixel >= saturation_exclude: cells in the bright
+                                   #  image centre clip first, so pixel-wise exclusion would bias the profile towards flatness/inversion
+    sample_roles: ["polyX", "fp_only_control"]  # [chosen] FP-expressing wells (Vector = autofluorescence only, empty_well = no cells)
+    timepoint_stride: 8            # [chosen] every 8th timepoint (2 h): cells move/divide between samples; ~2000 frames per role (I/O bound)
+    timepoint_offset: 4            # [chosen] first sampled timepoint (4, 12, 20, ...)
+    cell_threshold_noise_k: 10     # [chosen] cell pixel = (I - empty_bg) > 10 x empty-well pixel noise SD (~50-60 counts); FP cells are
+                                   #  typically 300-10000 counts above background, so the threshold removes medium/halo pixels only
+    min_cell_px_per_frame: 5000    # [chosen] frames with fewer cell pixels (~8 cells) skipped: per-frame normalisation needs a stable median
+    opening_iterations: 1          # [chosen] binary opening (3x3) removes isolated noise pixels above threshold
+    saturation_exclude: 65000      # [chosen] pixels >= 65000 excluded (clipped at the 65535 ceiling)
+    norm_clip_max: 5.0             # [chosen] frame-normalised (I-bg)/median clipped to [0,5]: limits bright puncta / outlier cells
+    block_px: 40                   # [chosen] 27x27 accumulation grid (40 px = 7.6 um ~ 1-2 cells)
+    min_block_cell_px: 1000        # [chosen] blocks (per split half) with fewer accumulated cell pixels are ignored
+    radial_bin_px: 40              # [chosen] radial profile bins
+    poly_degree: 4                 # [chosen] same degree/basis as the Harmony/Acapella polynomials
+  light_component:                 # empty-well light-dependent part = static(role) - static(dark proxy)
+    dark_proxy_role: "fl_low"      # [chosen] shortest exposure (GFP 0.04 s): its empty-well image ~ camera offset pattern only
+  mask_validation:                 # optional cell-level check with cellpose masks (run when masks exist); report only,
+                                   #  not used in the flat-field decision (few wells, colonies are spatially clustered)
+    wells: {GFP: ["B1", "B7", "B17", "B18"], RFP: ["C1", "C7", "C17", "C18"]}
+                                   # [chosen] all FP-expressing pilot wells (FP control + 3 PolyX). B18 alone was too dim in
+                                   #  GFP fl_low (median cell mean_bc 27 counts in half of its frames) to test the profile.
+                                   #  Whole-cell mean_bc is proportional to local illumination also for cells with puncta
+    fields: [1, 5]                 # [spec] pilot fields only: masks of other fields are still being written by the full
+                                   #  segmentation run, so using them would make the check depend on the run's progress
+    roles: ["fl_low", "fl_mid"]
+    timepoint_stride: 2            # [chosen] every 2nd timepoint (30 min): consecutive frames show nearly the same cells
+    min_cells_per_frame: 10        # [chosen] frame median normalisation needs >= 10 unsaturated, bright-enough cells
+    min_cell_bc: 50                # [chosen] cell mean (I - empty_bg) >= 50 counts (~7 x empty-well pixel noise SD): excludes
+                                   #  non-expressing cells, whose ratio to the frame median is noise / background error
+    min_frame_median_bc: 100       # [chosen] frames whose median selected-cell mean_bc < 100 counts are skipped (dim frames:
+                                   #  the normalisation denominator would be dominated by background error)
+    fg_bins: 10                    # [chosen] cells binned by flat-field value at the centroid (deciles)
+    radial_bin_px: 80              # [chosen] radial bins for "cell intensity vs distance from the image centre"
+    radial_ref_px: 270             # [chosen] radial curves normalised to their median inside r < 270 px (central quarter of
+                                   #  the field half-width, where every candidate profile is within ~2 % of its maximum)
+    min_cells_per_radial_bin: 50   # [chosen] radial bins with fewer selected cell-frames are not plotted / not scored
+    prefer_flag_ratio: 0.67        # [chosen] flag `mask_check_prefers_<alt>` when another candidate profile's radial rms is
+                                   #  < 0.67 x that of the final profile (clearly better at cell level; informational only)
+    # background-model check in wells WITH cells: median of (I - empty_bg) over pixels far from every mask
+    bg_check_extra_wells: {GFP: ["B20"], RFP: ["C20"]}  # [chosen] Vector wells (cells without FP) in addition to `wells`:
+                                   #  if the medium-only model holds in wells with cells, their residual is ~0
+    bg_far_px: 15                  # [chosen] pixels > 15 px (2.8 um, ~0.5 cell diameter) from any mask pixel = "far" background
+                                   #  (outside the 3-12 px annulus used by 04_extract_features)
+    bg_min_far_px: 20000           # [chosen] frames with fewer far pixels (confluent) are not scored (median of few px near
+                                   #  clusters is unstable)
+    min_cells_total: 200           # [chosen] a role / well needs >= 200 selected cell-frames for the FE slope (fewer: slope is
+                                   #  dominated by 1-2 colonies) -> n/a
+  report:                          # summary windows used only for the numbers quoted in preprocessing_report.md
+    drift_window_h: 2.0            # [chosen] background level "first / last 2 h" = mean over 8 timepoints (15-min interval):
+                                   #  averages per-timepoint noise (~0.1 count) while staying at the ends of the time course
+    residual_window_h: 5.0         # [chosen] background-residual "first / last 5 h" = median over ~10 sampled timepoints (every
+                                   #  2nd); also the "~5 h" point of the light-part decline (early bleaching phase)
+
+# ---------------------------------------------------------------------
+# features: scripts/04_extract_features.py (spec §3.3). Annulus geometry is read from
+# `background:` and cell flags from `qc:` above (not duplicated here).
+# ---------------------------------------------------------------------
+features:
+  full_run_foci_methods: ["dog", "tophat", "local_ratio"]
+                                   # [chosen, runtime] SECONDARY foci detectors of a default (full) run, in priority order; the
+                                   #  cfg foci.primary_method is always computed first (unprefixed columns), the first
+                                   #  max_secondary_foci_methods entries != primary are added as "{method}__" columns, other
+                                   #  methods are simply absent. Pilot 2026-10-01 (loaded M2): all 4 methods + mid = 3.2 s/frame of
+                                   #  foci (4.3 s/frame total, ~44 h single-process for ~37k frames); marginal cost per extra method
+                                   #  (shared prepare) dog 0.19-0.35 s < tophat ~0.2-0.35 < local_ratio 0.22-0.40 < log 0.57-0.65 s.
+                                   #  dog first: cheapest, band-pass principle differs from the (provisional) tophat primary.
+                                   #  --all-foci-methods (pilot / method study) runs every foci.METHODS detector instead
+  max_secondary_foci_methods: 2    # [chosen, runtime] 2 secondary methods in a full run (tophat, local_ratio when primary = dog):
+                                   #  after the foci._region_max speed-up (bit-identical, 20-60 % faster per method) the extra method
+                                   #  costs ~0.1-0.2 s/frame and enables the full-data proxy-robustness comparison (spec 5.1).
+  mid_channel_foci: true          # [chosen] also run the primary detector on fl_mid -> mid__n_foci / mid__fraction_... (sensitivity set)
+  bg_fallback_order: ["field_shaded", "field", "empty_well", "nonmask"]
+                                   # [chosen] used when a cell's annulus has < background.min_ring_pixels px (bg_unreliable):
+                                   #  field_shaded = empty-well image at the centroid + (bg_field - empty-well median over the same
+                                   #  far px): the background is NOT flat (empty-well level ~95-150 counts across the field,
+                                   #  vignetting). Pilot check vs reliable annulus medians: Vector GFP B20 / RFP C20 residual IQR
+                                   #  2 counts (field_shaded) vs 20-22 counts (flat field); expressing wells 3-32 vs 19-44 (rest = halo);
+                                   #  field = median of px > ring_outer_px from every cell (same image, same time; no empty-well model);
+                                   #  empty_well = prepro.empty_bg_image at the cell centroid (medium-only wells, same timepoint);
+                                   #  nonmask = median of all non-cell px (last resort in near-confluent frames; biased high by
+                                   #  halos/out-of-focus cells). bg_source column records which one was used.
+  min_field_bg_pixels: 2000        # [chosen] bg_field defined only if >= 2000 px (0.17 % of the field ~ 3 cell areas) lie farther
+                                   #  than ring_outer_px from every cell; fewer -> NaN (median of a few px near clusters is unstable)
+  annulus_exclude_bright_k: 5.0    # [chosen, pilot] background px (annulus AND field sets) whose smoothed quant intensity > frame bg
+                                   #  + 5 x 1.4826 MAD are unsegmented fluorescent material (cells missed by the BF segmentation,
+                                   #  debris) and are excluded. Pilot GFP B1 f1: without it the annulus median of ~10 % of cells
+                                   #  sat on missed bright cells (bg_local up to ~1600 vs field ~140). Halo at >= 3 px from a cell is
+                                   #  < 2 sigma above bg, so it is not removed. null = disable (pure geometric annulus)
+  annulus_exclude_smooth_sigma_px: 1.0  # [chosen] Gaussian sigma before that test, so single noisy px are not excluded
+  dark_level_hist_smooth_counts: 2.0   # [chosen] frame "dark" (true background) level = mode of the lowest peak of the integer
+                                   #  histogram of far-from-cell px, Gaussian-smoothed by 2 counts (camera noise SD ~5-7 counts,
+                                   #  01b noise_sd) so the mode is not a single-count spike; sigma = one-sided (below-mode)
+                                   #  1.4826 MAD. Robust when unsegmented cells cover > 50 % of the "background" (late frames)
+  frame_unseg_fluor_flag: 0.10     # [chosen] frame_bg_suspect if > 10 % of the field is fluorescent material >= ring_inner_px
+                                   #  from every mask (cells missed by the BF segmentation; ~ one third of a 0.3-confluent
+                                   #  field's cell area). Flag only; detectable in FP-expressing wells only
+  frame_bg_max_rel_sigma: 0.30     # [chosen, pilot] ... or if dark sigma / dark level > 0.30: pilot frames with a real medium
+                                   #  background have 0.08-0.21 (GFP all 175 frames 0.11-0.21; includes the field-wide shading),
+                                   #  so > 0.3 means the lowest histogram peak is not background (RFP C1/C7 t99: 0.29-0.48)
+  frame_bg_max_dark_over_empty: 1.5  # [chosen, pilot] frame_bg_implausible if dark level / empty-well median (quant ch) > 1.5
+                                   #  (~ +65 counts): no medium-level px left -> bg_unreliable set for ALL cells of the frame
+                                   #  (annulus, field and non-mask px all sit on unsegmented fluorescent cells). Pilot: GFP max 1.22
+                                   #  (glow of bright wells 1.05-1.2); RFP well-behaved frames <= 1.3; RFP C1/C7 t85-99 5.5-8.1,
+                                   #  C17/C18 t85-99 1.5-1.9 (unsegmented multilayer, unseg_fluor_frac up to 0.3)
+  heterogeneity_min_snr: 3.0      # [chosen] cv/mad_over_median/gini/entropy/top5/p9x ratios -> NaN if snr = mean_bc/(1.4826*bg MAD) < 3:
+                                   #  a uniform cell at snr s has cv ~ 1/s from background noise alone, so below ~3 the metrics
+                                   #  measure noise, not protein distribution (Vector/None cells fall here)
+  heterogeneity_min_pixels: 20     # [chosen] ... and if the cell has < 20 px (percentiles / entropy of tiny objects are unstable)
+  top_fraction: 0.05               # [spec] top5_fraction = share of the cell's (I-bg)+ signal in its brightest 5 % px (k = ceil(0.05 n) >= 1)
+  min_solidity: 0.85               # [chosen] = segqc.solidity_flag: solidity < 0.85 -> segmentation_qc reason "low_solidity"
+                                   #  (candidate merged cells / unsplit mother+bud); single cells ~0.95-1
+  bf_laplacian_ksize: 1            # [chosen] cv2.Laplacian aperture for bf_focus_var_lap; 1 = 3x3 [0,1,0;1,-4,1;0,1,0]
+                                   #  (classic variance-of-Laplacian focus score; bf_focus_var_lap_norm = var/mean^2 in frame QC)
+  float_dtype: "float32"           # [chosen] per-cell float columns stored as float32 (8 GB RAM; ~5-6 M GFP cell-frames);
+                                   #  time_min and integrated_* stay float64
+  parquet_compression: "zstd"      # [chosen] per-field / merged parquet compression
+  qc_max_rows_per_field: 20000     # [chosen] QC figures only: random subsample (seed 0) of cell rows per field to bound RAM
+  annulus_qc_frames:               # [chosen] frames drawn in 10_qc/features/annulus_*.png (sparse early, dense late)
+    - ["GFP", "B1", 1, 0]
+    - ["GFP", "B1", 1, 86]
+    - ["RFP", "C1", 1, 99]
+
+# ---------------------------------------------------------------------
+# tracking: scripts/03_track_cells.py (spec §3.2). Gates first swept on pilot GFP B1 f01 (area-jump proxy), then
+# re-tuned 2026-09-30/10-01 on GFP B1 f01, B18 f01, RFP C1 f01, C18 f01 with the fluorescence-continuity check
+# (tracking.flcheck; `--fl-check`): a link's reporter intensity jump (> 2-fold in 15 min) vs that of the nearest-
+# neighbour decoy gives an UPPER BOUND on its wrong-link probability. Rule: a class of marginal links admitted by a
+# looser setting is dropped when its bound is >= 0.5 (at least as likely wrong as right); "never force links".
+# ---------------------------------------------------------------------
+tracking:
+  # --- linking gates (spec) ---
+  max_centroid_disp_px: 20         # [chosen, pilot] drift-corrected centroid displacement gate (px; 3.8 um ~ 0.7 cell diam).
+                                   #  Continue links: median 1-2 px, p95 5-9 px. 20 -> 15 px removes links whose wrong-link bound is
+                                   #  only 0.1-0.2 (RFP C1/C18; GFP ~no change) -> keep 20; 30 = identical; 10 breaks true links
+                                   #  (RFP C1 tracks 4568 -> 6394)
+  min_iou_link: 0.3                # [chosen, pilot+flcheck] IoU gate for t-1 -> t links. Links with IoU 0.2-0.3 (admitted by 0.2)
+                                   #  have wrong-link bound 0.63 (RFP C1), 0.75 (C18), 0.92 (GFP B18), ~1 (GFP B1) -> excluded
+                                   #  (tracks +7-16 %). Band 0.3-0.4: bound 0.42 (RFP C1) -> kept (0.4 would add +27 % tracks).
+                                   #  True links: median IoU 0.81 (RFP) - 0.86 (GFP)
+  min_iou_gap_link: 0.4            # [chosen, pilot+flcheck] stricter IoU gate for links across 1..G missing/unsegmented frames
+                                   #  (gap closing): gap links IoU 0.3-0.4 had bound 0.45 (GFP B1), 0.54 (B18), 0.51 (RFP C1),
+                                   #  0.65 (C18) -> excluded; gap-link bound drops 0.10-0.19 -> 0.09-0.15, tracks +3-9 %
+  gap_closing_frames: 3            # [chosen, pilot+flcheck] cellpose "flickers" (stacked / out-of-focus cells missed for 1-3 frames).
+                                   #  With the gates above: G=1 -> 2 -> 3 tracks (GFP B1) 1619 -> 1357 -> 1254, (RFP C1) 6408 ->
+                                   #  5641 -> 5203; marginal links added by the 2nd / 3rd frame have wrong-link bound 0.11-0.25 /
+                                   #  0.14-0.20 (0.47 in RFP C18) -> both kept. Colonies barely move (median disp 1-2 px), so a
+                                   #  vacated spot is rarely re-occupied within 45 min. (Earlier B1-only sweep with the area-jump
+                                   #  proxy: G=0/1/2/3 -> 2596/1535/1275/1170 tracks, jump rate flat 5.8 -> 6.1 %)
+  gap_cost_per_frame: 0.05         # [chosen] added to 1-IoU per skipped frame in the joint (t-1 + open tails) assignment:
+                                   #  a small tie-breaker that prefers the t-1 cell over an older tail at similar IoU
+  split_min_overlap_fraction: 0.3  # [spec] new object with >= this fraction of its area inside a continued t-1 object -> split
+  # --- drift ---
+  drift_method: "mask"             # phase cross-correlation on binary masks ("bf" = on brightfield)
+  drift_bf_fallback: true          # use BF when either frame has < drift_min_cells cells
+  drift_min_cells: 5               # below this, mask phase correlation is not trusted
+  drift_max_px: 50                 # |shift| larger than this is rejected (set to 0)
+  drift_min_dice_gain: 0.0         # accept a shift only if mask Dice(shifted) >= Dice(unshifted) + this
+  # --- bud / split candidate parents ---
+  bud_contact_px: 3                # spec: new object within 3 px of a linked cell = touching
+  bud_max_area_ratio: 0.6          # spec: bud area / candidate-parent area must be < 0.6
+  bud_min_axis_ratio: 0.4          # new object must be compact (minor/major axis >= 0.4) to be a bud; thin debris -> start
+  bud_full_score_area_ratio: 0.35  # confidence size term = 1 up to this area ratio, linear to 0 at bud_max_area_ratio
+  bud_full_score_contact_frac: 0.2 # confidence contact term = 1 when >= 20 % of the bud's 3-px rim lies on the parent
+  # --- segmentation-failure frames (treated as gaps) ---
+  bad_frame_rel_cells: 0.5         # n_cells < 0.5 x median of neighbouring frames -> frame excluded
+  bad_frame_min_cells: 20          # ... only when the neighbour median is >= this
+  bad_frame_window: 2              # neighbours = +-2 available frames
+  # --- division-like event counting (track summary) ---
+  division_min_child_track_len: 3  # child tracks observed in fewer frames are not counted
+  division_min_parent_confidence: 0.2  # child events with lower parent_confidence are not counted
+  # --- QC / figures (do not change tracking results) ---
+  qc_long_track_frames: 10         # spec: frac_tracks_len_ge10
+  qc_area_jump_ratio: 1.5          # link with area ratio > 1.5 (or < 1/1.5) counted as area jump
+  # --- per-frame tracking-quality flag (adds columns only; changing it re-runs tracking) ---
+  qc_low_linked_fraction: 0.85     # [chosen, pilot] frame flag low_continuity (frameqc + tracks.frame_low_continuity) when the
+                                   #  linked fraction < 0.85. GFP pilot B1/B7/B17/B18/B20 frames before 12 h: p1 0.87-0.88, median
+                                   #  0.92-0.96 -> < 0.85 = abnormal re-segmentation (missed / merged cells in multilayer areas).
+                                   #  Needed because missed cells LOWER mask confluency: late GFP B18/B20 frames have mask
+                                   #  confluency 0.3-0.4 while linked fraction falls to 0.6-0.8 (not caught by qc.confluency_flag)
+  qc_low_continuity_min_cells: 20  # [chosen] flag only frames with >= 20 cells (empty None wells: 3-19 debris objects -> noisy ratio);
+                                   #  also the min n_cells of frames used for the QC count_growth_rate_per_h fit (ln n_cells ~ time)
+  # --- segmentation reliable window (FLAG only, v1.2; tracks are NOT cut: downstream keeps in_reliable_window rows) ---
+  #  Column in_reliable_window on tracks / events / frameqc (+ in_window_* on track_summary, *_in_window QC metrics).
+  #  Changing these keys only re-annotates saved tables (no re-tracking); a re-run also refreshes them when the
+  #  segmentation-QC table changed.
+  reliable_window_source: "segqc"  # [chosen] latched per-well-field window of 10_segmentation_qc.py (first_unreliable_tp in
+                                   #  10_qc/segmentation_qc_summary.csv: confluency / unsegmented texture / count drop, 2-of-3
+                                   #  latched; empty wells = no window), used only if it evaluated every frame the tracker used;
+                                   #  otherwise (or "confluency") the fallback rule below
+  reliable_window_fallback_k: 2    # [chosen] fallback: window ends at the first used frame starting a run with >= 2 of 3
+  reliable_window_fallback_w: 3    #  consecutive used frames of mask confluency > qc.confluency_flag (same 2-of-3 latching as
+                                   #  segqc.window_persist_k/w: one noisy frame does not end the window)
+  qc_confluency_bins: [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.55, 0.6, 0.7, 1.0]
+  overlay_crop_px: 256             # overlay crop size (native px)
+  overlay_n_frames: 3              # consecutive frames per overlay
+  qc_overlays: ["GFP:B1:1:40", "GFP:B7:1:84", "RFP:C1:1:40"]  # DS:well:field:first tp (B1 mid, B7 late confluent, RFP mid)
+  gallery_n_per_class: 4           # event gallery: random events per class (split/bud x high/low confidence)
+  gallery_crop_px: 96              # event gallery crop size (native px, ~3 cell diameters)
+  gallery_seed: 0                  # fixed seed -> same events drawn on every rerun
+  n_workers: 1                     # well-field jobs in parallel
+  flcheck:                         # --fl-check: fluorescence-continuity validation of links (QC only, never changes tracks).
+                                   #  Reporter expression differs strongly between neighbours but little within a cell in 15 min,
+                                   #  so a wrong link shows up as an intensity jump; decoy = nearest other cell at t.
+    wells: {GFP: ["B1", "B7", "B17", "B18"], RFP: ["C1", "C7", "C17", "C18"]}  # expressing pilot wells (PolyX A/E/K + FP);
+                                   #  Vector/None have no reporter -> no identity information
+    fields: [1, 5]                 # pilot fields
+    min_snr: 10                    # t-1 cell tested only if mean_bc > 10 x frame background noise SD (clearly expressing), so the
+                                   #  ratio is not dominated by noise; linked/decoy intensities are floored at 1 x noise SD
+    fold: 2.0                      # |log2(mean_bc(t) / mean_bc(t-1))| > 1 = intensity jump (a >2-fold change of a cell's mean in
+                                   #  15 min is not expected for a diffuse/punctate FP; photobleaching per frame is small)
+    bg_exclude_dilation_px: 5      # frame background = median of quant-channel px > 5 px from any mask (outside confocal halo)
+    min_bg_pixels: 5000            # frames with fewer background px are skipped (median of a few px in confluent frames unstable)
+    confluency_bins: [0.0, 0.3, 0.55, 1.0]   # summary subsets: sparse / dense / above qc.confluency_flag
+
+# ---------------------------------------------------------------------
+# foci: punctum / focus detection (scripts/foci.py), calibrated by
+# scripts/06_detect_foci.py -> 05_aggregation/foci_method_comparison.md.
+# Pixel 0.19 um; yeast puncta ~0.2-1 um (1-5 px); PSF FWHM ~0.23 um (1.2 px).
+# Fluorescence cannot prove physical aggregation: "puncta/foci/aggregation-like".
+# ---------------------------------------------------------------------
+foci:
+  primary_method: "dog"            # [chosen 2026-10-01, OVERRIDES the study's rule-based pick "local_ratio"]
+                                   #  Rationale: all 4 selected sets are feasible (FP-control <= 5 % in every expression bin) and
+                                   #  dog/local_ratio tie on PolyX expression-matched excess (1.3 vs 1.2 pt, within the 1-pt
+                                   #  tolerance). The rule then ranks synthetic Gaussian spike-in recovery (local_ratio 33 % vs dog 19 %)
+                                   #  above low/mid-channel agreement. We rank reproducibility first: fl_low and fl_mid are two
+                                   #  independent exposures of the same cell (test-retest), and local_ratio calls agree poorly
+                                   #  (Cohen kappa 0.12-0.19) whereas dog agrees best of all methods (0.46-0.47 GFP & RFP); spike-ins
+                                   #  are idealised isotropic Gaussians. dog's 3.2-3.5 % rate in Vector cells concerns
+                                   #  non-expressing (autofluorescence) cells, which are excluded from aggregation summaries.
+                                   #  local_ratio and tophat are kept as "{method}__" sensitivity variants (features.full_run_foci_methods).
+  selection_criterion: "feasible = FP-only-control cells with >=1 focus <= 5% in EVERY expression bin (>=100 cells) in GFP and RFP and Vector <= 5%; then max mean PolyX expression-matched excess (tol 1 pt) -> synthetic spike-in recovery (tol 2 pt) -> low/mid kappa -> lower worst-bin FP (pilot wells, fields 1+5, every 12th frame)"
+  common: &foci_common             # shared by all methods (YAML merge into each method below)
+    smooth_sigma_px: 0.7           # Gaussian pre-smoothing ~PSF sigma: suppresses single-pixel shot noise before peak tests
+    use_noise_model: true          # floor per-cell sigma by Poisson+read noise estimated from the image (2nd differences),
+                                   #  so near-uniform dim cells cannot get sigma ~ 0 (MAD quantisation)
+    cyto_quantile: 0.75            # cytoplasm level = this quantile of (I-bg) in the cell (median is pulled down by the vacuole)
+    sigma_mode: "mad"              # per-cell noise sigma_c used by k_sigma (all floored by the Poisson+read model):
+                                   #  "mad" = 1.4826*MAD(I-bg in cell) [spec default; includes vacuole/cytoplasm structure -> conservative],
+                                   #  "mad_hp" = 1.4826*MAD of the high-pass residual J - G(hp_sigma_px)*J (fine clutter + noise),
+                                   #  "noise" = Poisson+read model only. Swept by 06_detect_foci.py
+    hp_sigma_px: 2.0               # high-pass scale for "mad_hp" (2 px = 0.38 um ~ punctum scale; slower vacuole/cell gradients removed)
+    region_peak_fraction: 0.5      # focus extent = connected core >= 0.5 x the component's peak response (half maximum), so
+                                   #  a punctum sitting on a bright cytoplasm plateau does not bleed into the whole cell
+    k_sigma: 3.0                   # seed: response > k * sigma_c (sigma_c per sigma_mode, floored by noise model); default only,
+                                   #  every method block below overrides it with the 06_detect_foci.py selection
+    min_contrast: 0.5              # AND response > min_contrast * cell median (I-bg): relative excess over the diffuse level
+    grow_k_sigma: 2.0              # hysteresis low: candidate component = connected px with response > 2 x sigma_noise (Poisson+read
+                                   #  model, NOT sigma_mode), then its half-max core (significance tested at the peak);
+                                   #  independent of k_sigma so 06_detect_foci.py can sweep thresholds exactly (keep <= k_sigma)
+    min_area_px: 3                 # >= 3 px (0.11 um^2): isolated 1-2 px noise excursions in dim cells are not foci
+    max_area_px: 40                # <= 40 px (1.44 um^2, eq. diam 1.35 um): nucleus (~2 um) / vacuole-sized compartments are not puncta
+    max_elongation: 3.0            # sqrt(l1/l2) of pixel moments: vacuole-exclusion rims and edge bands are elongated arcs
+    min_edge_dist_px: 2            # response peak >= 2 px inside its cell: neighbour bleed / BF-mask offset peak on the boundary
+    min_peak_over_cyto: 1.2        # smoothed peak (I-bg) >= 1.2 x cytoplasm level: vacuole rims are AT cytoplasm level
+    connectivity: 1                # 4-connectivity for focus regions (conservative; no diagonal merging)
+  # Per-method keys below the merge = 06_detect_foci.py selection (2026-10-01; foci_selected_params.yaml): the
+  #  most sensitive set of each method whose FP-control rate is <= 5% in every expression bin (GFP+RFP) and
+  #  Vector <= 5%, ranked as in selection_criterion. Worst-bin FP / Vector / synthetic recovery / kappa in comments.
+  tophat:                          # fp_worst 5.0%, Vector 0.0%, spike recovery 28%, kappa 0.36
+    <<: *foci_common
+    radius_px: 2                   # disk r = 2 px (0.95 um diameter): only structures narrower than ~1 um survive (selected over r3/r4)
+    sigma_mode: "mad_hp"           # high-pass MAD: vacuole/cell-scale structure does not inflate sigma (selected)
+    k_sigma: 5.0                   # selected (grid 2.5-8)
+    min_contrast: 0.5              # selected: peak response > 0.5 x cell median
+    min_peak_over_cyto: 1.25       # selected: smoothed peak >= 1.25 x cytoplasm (p75)
+    min_area_px: 5                 # selected: >= 5 px (0.18 um^2)
+  # 2026-10-06 SENSITIVITY UPDATE of the primary detector (visual inspection showed puncta that were not detected).
+  #  Evidence: 05_aggregation/foci_sensitivity_update.md; studies/foci_sensitivity/06b_foci_sensitivity.py (extraction,
+  #  1152-set grid) + studies/foci_sensitivity/06c_select.py (8640 sets, 2 blind annotators, 480 cells:
+  #  100 consensus positives / 263 negatives, kappa 0.92 on cells both scored 0/1) + 06d_galleries.py (overlays).
+  #  Cause of the misses: min_contrast 1.0 x cell median rejected high-SNR puncta in bright / multi-punctum cells
+  #  (sole blocker in 19 of 31 missed positives) and max_area_px 40 rejected bright compact blobs whose
+  #  half-max core is 45-100 px (7 of 31).  The fix moves specificity from the median-contrast test to
+  #  peak-over-cytoplasm (1.6 x p75) + k_sigma 5, widens the DoG surround (sigma2 4 px) and adds a
+  #  large-focus exception (<= 80 px if peak response > 3 x cell median; new optional foci.py keys).
+  #  Current -> new (well-balanced visual metrics; see report for design-weighted / unweighted):
+  #   visual recall 68 -> 80 % (unweighted 69 -> 80 of 100; paired bootstrap 95 % CI of the gain +5..+19 pt),
+  #   visual FP rate 4.6 -> 4.3 %, FP-control cells with >= 1 focus GFP 1.8 -> 2.3 %, RFP 0.6 -> 1.1 %,
+  #   worst expression bin GFP 4.2 -> 5.5 %, RFP 8.3 -> 5.9 % (the old set FAILED the 8 % bin limit),
+  #   spike-in recall at amplitude 1x cytoplasm 9 -> 45 %, all spike-ins 22 -> 47 %;
+  #   agg-prone wells with >= 1 focus GFP 18.8 -> 27.2 %, RFP 20.6 -> 28.0 % (processed study frames).
+  #  Lost: single spots in extremely dim cells (log10 mean_bc < ~1), see report.  Same runtime (fl_low only).
+  #  The previous set is kept verbatim as foci.dog_previous (reproduces the 2026-10-01 04 tables).
+  dog:                             # selected 2026-10-06 by 06c_select.py (rule in foci_sensitivity_update.md)
+    <<: *foci_common
+    sigma1_px: 1.0                 # inner Gaussian ~ punctum scale (0.19 um)
+    sigma2_px: 4.0                 # 2026-10-06: 3 -> 4 px (0.76 um surround): stronger response of 0.5-1 um foci
+                                   #  (spike-in recall sigma 2.5-3.5 px up) ; with k_sigma 5 no dim-bin FP increase
+    normalized_conv: true          # smooth within cell mask only, so dark background does not brighten cell edges
+    sigma_mode: "noise"            # selected: Poisson+read noise only (DoG already removes slow structure)
+    region_peak_fraction: 0.5      # unchanged (0.3 grows regions past max_area_px and LOSES foci)
+    k_sigma: 5.0                   # 2026-10-06: 3 -> 5 (peak response > 5 x Poisson+read noise): removes the dim-cell
+                                   #  noise foci (RFP bin log10 1.5-1.75: 8.3 % -> 3.5 %) that a lower contrast admits
+    min_contrast: 0.5              # 2026-10-06: 1.0 -> 0.5 (peak response > 0.5 x cell median): puncta in bright or
+                                   #  multi-punctum cells (cell median raised by the cytoplasm/puncta) were rejected
+    min_peak_over_cyto: 1.6        # 2026-10-06: 1.0 -> 1.6 (smoothed peak >= 1.6 x cytoplasm p75): main specificity
+                                   #  filter now; vacuole rims / lobed cytoplasm sit at ~1.1-1.5 x p75
+    min_area_px: 3                 # selected: >= 3 px (0.11 um^2)
+    max_area_px: 40                # unchanged; a plain 80/160 px limit raises FP worst bin to 9-12 %
+    min_edge_dist_px: 2            # unchanged; 1 px adds neighbour-bleed FP (worst bin +2 pt) for ~0 recall
+    large_max_area_px: 80          # 2026-10-06 NEW (foci.select optional key): regions 41-80 px are kept if ...
+    large_min_contrast: 3.0        # ... their peak response > 3 x cell median (bright compact aggregation-like blobs;
+                                   #  nucleus/vacuole-sized diffuse regions have contrast < 1)
+  dog_previous:                    # 2026-10-01 dog set (primary until 2026-10-06), kept to reproduce old 04 outputs:
+    <<: *foci_common               #  pass cfg["foci"]["dog_previous"] as params to foci.detect (not used by any script)
+    sigma1_px: 1.0
+    sigma2_px: 3.0
+    normalized_conv: true
+    sigma_mode: "noise"
+    k_sigma: 3.0
+    min_contrast: 1.0
+    min_peak_over_cyto: 1.0
+    min_area_px: 3
+  log:                             # fp_worst 4.0%, Vector 0.1%, spike recovery 16%, kappa 0.40
+    <<: *foci_common
+    sigma_px: 1.5                  # LoG scale: blob radius ~ sqrt(2)*sigma = 2.1 px (0.4 um) (selected over 1.0)
+    normalized_conv: true          # as dog
+    split_touching: true           # watershed from LoG local maxima: one focus per maximum; the unsplit core must still be
+                                   #  <= max_area_px (foci.py parent_area), else nucleus-sized plateaus fragment into several foci
+    sigma_mode: "mad_hp"           # selected
+    k_sigma: 5.0                   # selected
+    min_contrast: 2.0              # selected: peak response > 2 x cell median
+    min_peak_over_cyto: 2.0        # selected: smoothed peak >= 2 x cytoplasm (p75)
+    min_area_px: 5                 # selected
+  local_ratio:                     # PRIMARY. fp_worst 2.8%, Vector 0.9%, spike recovery 33%, kappa 0.15 (low; see report)
+    <<: *foci_common
+    ratio: 2.0                     # selected: pixel (smoothed I-bg) > 2 x cell's own median (I-bg) (= 1 + min_contrast 1.0)
+    sigma_mode: "mad_hp"           # selected
+    k_sigma: 3.0                   # selected
+    min_contrast: 1.0              # informational for local_ratio (its contrast is ratio - 1); kept equal to the selection
+    min_peak_over_cyto: 1.5        # selected: smoothed peak >= 1.5 x cytoplasm (p75), so exclusion rims at cytoplasm level fail
+    min_area_px: 3                 # selected
+  study:                           # 06_detect_foci.py method comparison (pilot data only)
+    wells: {GFP: ["B1", "B7", "B17", "B18", "B20"], RFP: ["C1", "C7", "C17", "C18", "C20"]}  # PolyX A,E,K + FP + Vector (None wells: no cells)
+    fields: [1, 5]                 # pilot fields
+    timepoint_step: 12             # every 12th usable frame (3 h): spans the whole time course; extraction costs ~10-25 s/frame
+                                   #  (8 variants x 2 channels) on the loaded 8 GB M2, so step 6 (~80 min for 20 well-fields) was
+                                   #  halved; still >= 100 qc FP-control cells per expression bin
+    timing_every_n_frames: 4       # runtime benchmark (warm + cold foci.detect per method) on every 4th study frame only (it adds ~4 s/frame)
+    exclude_confluent: true       # drop frames with confluency > qc.confluency_flag (multilayer / BF-mask misalignment)
+    fp_target: 0.05                # feasibility: FP-only-control cells with >=1 focus <= 5 % in EVERY expression bin
+    vector_target: 0.05            # and Vector (no FP, autofluorescence) cells with >=1 focus <= 5 %
+    n_expr_bins: 6                 # equal-count bins of EXPRESSING FP-control cells' mean_bc (fl_low), + 1 non-expressing bin
+    expressing_vector_quantile: 0.99   # expressing = mean_bc above the Vector cells' 99th pct (autofluorescence);
+                                       #  FP/PolyX wells are mixed populations (~25 % expressing in GFP B18 f1 t42)
+    expressing_fallback_noise_k: 10    # if no Vector cells: expressing = mean_bc > 10 x median per-cell noise sigma
+    max_bg_over_frame_median: 2.0  # annulus bg > 2x the frame's median cell bg = contaminated by unsegmented fluorescent cells -> excluded
+    min_cells_per_bin: 100         # bins with fewer qc cells are ignored by the criterion (binomial SE at 5 % > 2 %)
+    detection_tolerance: 0.01      # combos within 1 percentage point of the best PolyX excess -> ranked by synthetic recovery
+    spike_tolerance: 0.02          # combos within 2 points of the best synthetic-punctum recovery -> tie-break by low/mid kappa
+    spikein:                       # known-truth sensitivity: plant 1 Gaussian punctum per expressing FP/PolyX cell (fl_low)
+      timepoint_step: 12           # every 12th frame (3 h); ~200-600 planted puncta per frame
+      amplitudes_rel_cyto: [0.25, 0.5, 1.0, 2.0]   # planted peak = value x cell cytoplasm level (p75 of I-bg): faint..obvious
+      sigmas_px: [0.6, 1.0, 1.6]   # Gaussian sigma: FWHM 0.27 / 0.45 / 0.72 um (diffraction-limited .. ~1 um puncta)
+      min_edge_px: 3               # planted centre >= 3 px inside the cell (so the edge filter is not what is being tested)
+      min_cyto_over_noise: 10      # plant only in clearly expressing cells: cytoplasm level >= 10 x per-cell noise sigma
+    grid:                          # swept post hoc with foci.select(); every k_sigma must be >= common.grow_k_sigma
+      sigma_mode: ["mad", "mad_hp", "noise"]   # which per-cell sigma the k_sigma test uses (see common.sigma_mode)
+      k_sigma: [2.5, 3, 4, 5, 6, 8]
+      min_contrast: [0.25, 0.5, 1.0, 2.0]        # local_ratio: ratio = 1 + value
+      min_peak_over_cyto: [1.0, 1.25, 1.5, 2.0]
+      min_area_px: [3, 5]
+    variants:                      # response-scale variants (response image computed once per variant)
+      tophat: [{radius_px: 2}, {radius_px: 3}, {radius_px: 4}]
+      dog: [{sigma1_px: 1.0, sigma2_px: 2.0}, {sigma1_px: 1.0, sigma2_px: 3.0}]
+      log: [{sigma_px: 1.0}, {sigma_px: 1.5}]
+      local_ratio: [{}]
+    persistence:                   # temporal persistence of calls within 03_tracking tracks (selected params, fl_low)
+      wells: {GFP: ["B1", "B7", "B17", "B18"], RFP: ["C1", "C7", "C17", "C18"]}  # PolyX A,E,K + FP control (only where tracks exist)
+      fields: [1]                  # one pilot field per well (every frame x 4 methods ~3 s/frame on the loaded 8 GB M2)
+      timepoint_step: 1            # consecutive frames (15 min): lag-1 persistence needs every frame
+      min_pairs: 30                # P(pos at t+1 | pos at t) reported only with >= 30 positive-at-t cell pairs (else NaN)
+    random_seed: 20260930          # example-cell sampling for overlay figures
+    n_examples_fp: 4               # overlay rows: bright diffuse FP-control cells
+    n_examples_polyx_pos: 4        #   bright PolyX cells where >=1 method calls a focus
+    n_examples_polyx_neg: 2        #   bright PolyX cells without calls
+    n_examples_dim: 3              #   dim expressing cells (lowest expressing FP-control bin)
+    figure_dpi: 130
+    synthetic:                     # known-truth check of the selected sets on non-punctum structures (06 --stage analyse)
+      box_px: 40                   # one synthetic cell per 40x40 px box
+      cell_radius_px: 13           # ~5 um diameter yeast cell (area ~530 px, inside qc area limits)
+      cyto_levels: [60, 300, 1500] # cytoplasm counts above bg: dim .. bright fl_low cells of the pilot wells
+      bg_counts: 100               # camera/medium background level (order of the measured annulus bg)
+      read_sd: 2.0                 # Gaussian read noise (counts)
+      gain: 1.0                    # shot-noise variance per count (Poisson-like; the real slope is estimated per image)
+      vacuole_radius_px: 7         # dark vacuole (1.3 um radius) -> bright cytoplasmic exclusion rim around it
+      vacuole_rel_cyto: 0.25       # vacuole signal relative to cytoplasm
+      edge_rel_cyto: 1.5           # 2-px bright cell edge (edge brightening / mask offset)
+      compartment_radii_px: [3, 4, 5, 6]   # single bright compartment, diam 1.1-2.3 um (nucleus-like at r >= 4)
+      compartment_rel_cyto: 2.0    # compartment 2x cytoplasm (e.g. nuclear accumulation of a charged PolyX)
+      punctum_amplitudes_rel_cyto: [0.5, 1.0, 2.0, 4.0]   # true Gaussian punctum, peak = a x cytoplasm
+      punctum_sigma_px: 1.0        # FWHM 0.45 um (diffraction-limited-ish)
+
+time:
+  interval_nominal_min: 15         # [metadata] ~908 s between TimepointIDs
+
+segqc:
+  # ---- 10_segmentation_qc.py (spec §3.4) + 10b_segqc_model_comparison.py.
+  # ---- Object-size / edge / confluency thresholds are NOT duplicated here:
+  # ---- they are read from the shared `qc:` section (min/max_cell_area_px, edge_margin_px, confluency_flag).
+  random_seed: 20260930            # [chosen] fixed seed -> identical frame sample and crop positions on every rerun
+  pilot_wells: {GFP: ["B1", "B7", "B17", "B18", "B20", "B22"], RFP: ["C1", "C7", "C17", "C18", "C20", "C22"]}  # [spec §1] pilot set used by --pilot
+  pilot_fields: [1, 5]             # [spec §1] pilot fields used by --pilot
+  skip_incomplete_well_fields: true  # [chosen] well-fields with fewer masks than usable frames (02 still writing) are left out unless
+                                   #  --include-incomplete: a partly segmented field biases the time-bin statistics towards early
+                                   #  timepoints and changes the seeded sample on every rerun
+  stats_workers: 1                 # [chosen] processes for the per-frame stats step (one well-field per task, ~0.2-0.3 GB and ~1 core
+                                   #  each). 1 while 02_segment_cells.py runs (8 GB RAM, swapping); pass --workers 3-4 once it has finished
+  reliability_lite_stats: true     # [chosen] --reliability-only computes only what the reliable window needs (object areas/edge contact,
+                                   #  mask confluency, BF texture): per-object solidity, fluorescence capture and BF focus are skipped
+                                   #  (pilot: 0.06 vs 0.2-0.3 s/frame; in_reliable_window identical on 187 test frames; frame_qc then
+                                   #  lacks 'many_irregular').
+                                   #  Lite cache entries are recomputed in full by any normal (non --reliability-only) run
+  time_bin_names: ["early", "mid", "late"]
+  time_bin_edges_frac: [0.0, 0.3333, 0.6667, 1.0]  # [chosen] tertiles of each dataset's timepoint range (GFP 0-86, RFP 0-99); last bin right-closed
+  frames_per_stratum: 1            # [chosen] frames drawn per dataset x well x time bin (random field+timepoint; seeded per stratum so adding wells does not change earlier draws)
+  bf_display_percentiles: [0.5, 99.5]   # [chosen] display-only BF contrast stretch, per frame
+  bf_display_transform: {GFP: "linear", RFP: "log"}  # [chosen, display only] RFP BF carries mScarlet bleed-through up to ~10x the
+                                   #  medium level (C18 t98: medium 25k, cells 65k); a linear stretch hides the transmitted-light
+                                   #  contrast of dim / non-expressing cells, so RFP BF is shown as log(BF) (visually checked)
+  fl_display_percentiles: [0.5, 99.8]   # [chosen] display-only quant-channel stretch, per frame (panel titles print the raw range so Vector/None autofluorescence is not mistaken for signal)
+  overview_px: 540                 # [chosen] full 1080-px field shown at half size; outlines drawn on nearest-neighbour downsampled labels
+  crop_px: 180                     # [chosen] native-pixel crop (~34 um) shown zoomed; ~10-40 cells -> small enough to count errors by eye
+  crop_zoom: 3                     # [chosen] nearest-neighbour zoom for crops (cell ~28 px -> ~84 px on screen)
+  contact_tile_px: 360             # [chosen] panel size in the per-dataset contact sheets (overview + 2x crop per tile)
+  solidity_flag: 0.85              # [chosen] pixel convex-hull solidity below this -> 'irregular' object (candidate merge of 2 cells / unsplit mother+bud); single yeast cells measure ~0.96 (B1 pilot)
+  area_hist_bin_um2: 1.0           # [chosen] bin width of the area histograms
+  area_hist_max_um2: 100.0         # [chosen] histogram x-range (qc.max_cell_area_px 2500 px = 90 um2)
+  # Heuristic per-frame reliability rule used for the verdict (a frame is 'ok' when all hold,
+  # in addition to confluency <= qc.confluency_flag). Chosen from the pilot distributions (see 10_qc/segmentation_qc.md):
+  reliable_max_frac_tiny: 0.05     # [chosen] >5% objects < qc.min_cell_area_px suggests debris/over-splitting
+  reliable_max_frac_huge: 0.01     # [chosen] >1% objects > qc.max_cell_area_px suggests merged cells
+  reliable_max_frac_irregular: 0.10  # [chosen] >10% low-solidity objects suggests systematic merges
+  # Missed-cell detectors (mask-based confluency cannot see cells cellpose did not segment):
+  # BF texture = sqrt(Gauss(hp^2)) / median(BF), hp = BF - Gauss(BF), on a block-downsampled BF.
+  bf_texture_downsample: 4         # [chosen] 1080 -> 270 px grid (cell ~7 px); fast, texture metric only
+  bf_texture_bg_sigma_px: 6        # [chosen] high-pass sigma on the downsampled grid (= 24 native px ~ 1 cell diameter)
+  bf_texture_energy_sigma_px: 2    # [chosen] smoothing of the squared high-pass (local energy)
+  bf_texture_threshold: 0.10       # [chosen] pilot: medium background median 0.01 / p99 <= 0.07, in-cell median >= 0.12 (GFP and RFP)
+  bf_texture_far_px: 24            # [chosen] textured pixels farther than this from any mask (beyond BF halos, ~1 cell diameter) = unsegmented
+  max_unsegmented_texture_frac: 0.03   # [chosen] >3% of the field textured but >24 px from any mask -> 'missed_cells' (sparse good frames ~0.00-0.01; failing GFP FP frames 0.12-0.35)
+  count_drop_window: 4             # [chosen] objects/field compared with the median of the previous 4 segmented frames (1 h)
+  count_drop_fraction: 0.15        # [chosen] >15% drop in 15-60 min is not biological for budding yeast (cells do not vanish) -> 'count_drop'
+  frame_flag_min_objects: 20       # [chosen] fraction flags (tiny/huge/irregular) and count_drop need >=20 objects; below -> 'few_objects' (empty None wells: 3-19 debris objects/field)
+  # Fluorescence capture (expressing wells only): fraction of fluorescent pixels (quant ch, 2x-binned,
+  # > bg + k * 1.4826*MAD of pixels > fl_bg_exclude_px from masks) that lie inside a mask. Missed or
+  # BF/confocal-misregistered cells lower it. NaN when too few fluorescent pixels (Vector/None, dim wells).
+  fl_signal_k_mad: 5.0             # [chosen] 5 robust SD above the non-cell background
+  fl_bg_exclude_px: 8              # [chosen] background pixels must be > 8 px from any mask (outside confocal blur / BF halo)
+  fl_min_signal_frac: 0.01         # [chosen] < 1% of the field fluorescent -> NaN
+  # Latched reliable window per well-field (column in_reliable_window of segmentation_qc_summary.csv): it ends at
+  # the first frame where >= window_persist_k of window_persist_w consecutive segmented frames fail; later frames stay
+  # outside even if metrics recover (pilot RFP C17/C20: multilayer carpet at 12-18 h, cellpose finds 10-20 % of the
+  # cells, mask confluency FALLS to 0.1-0.3, then partially "recovers" while the field stays fully covered).
+  # A frame fails if mask confluency > qc.confluency_flag, or unsegmented texture > window_max_unseg_texture_frac,
+  # or (window_use_count_drop) an object-count drop (segqc.count_drop_*).
+  window_confluency_flag: 0.65     # [chosen 2026-10-01 after the full run; was qc.confluency_flag 0.55] confluency cut used ONLY for
+                                   #  the reliable window. Manual error counts (manual_error_counts.csv, 40 crops): error rate 7 % at
+                                   #  confluency 0.55-0.60 (71 cells), 4 % at 0.60-0.65 (100 cells) vs 38 % at 0.65-0.70 (66 cells);
+                                   #  single-layer monolayers at 0.60-0.62 (GFP B17 f05; GFP B6 t0, check_GFP_B6_dense_start.png)
+                                   #  are segmented well. 0.55 excluded densely seeded wells (GFP B2/B4/B6) from the start.
+                                   #  Results with the old 0.55 window are kept in 07_summary/sensitivity_window_conf055/.
+  window_persist_k: 2              # [chosen] same 2-of-3 persistence rule as the onset analysis: one noisy frame does not end a window
+  window_persist_w: 3
+  window_max_unseg_texture_frac: 0.10  # [chosen, pilot] 'severe' missed-cell level. 0.03-0.10 in RFP C1/C7/C18 = mostly out-of-focus
+                                   #  bleed-through glow between clusters with in-focus cells segmented (manual crops); carpet
+                                   #  failures (GFP B18/B20, RFP C17/C20) reach 0.25-0.58
+  window_use_count_drop: true      # [chosen] a persistent > count_drop_fraction object-count drop also ends the window
+  error_extra_conf_min: 0.45      # [chosen] extra seeded random counting crops from unflagged frames at mask confluency >= 0.45 (regime that sets the tracking cut-off; the time-stratified sample has few)
+  error_extra_n_per_dataset: 4     # [chosen] number of such extra crops per dataset
+  targeted_crops:                 # [chosen after visual inspection] [DS, well, field, tp, y0, x0, "note"] crops documenting failure modes (not used for error rates); windows located as max / mixed unsegmented-texture 180-px windows
+    - ["GFP", "B18", 5, 63, 128, 748, "FP late: textured multilayer area without masks next to segmented cells"]
+    - ["GFP", "B20", 5, 62, 456, 476, "Vector late: fully covered field, most cells unsegmented"]
+    - ["GFP", "B20", 1, 53, 256, 572, "Vector mid (13 h): onset of missed cells"]
+    - ["GFP", "B17", 5, 2, 330, 670, "early: thin debris fibres segmented as tiny objects"]
+    - ["GFP", "B1", 5, 55, 418, 683, "3-D cluster: confocal GFP plane vs BF-derived outlines disagree locally"]
+    - ["RFP", "C1", 1, 53, 532, 520, "RFP mid: BF dominated by mScarlet bleed-through; unsegmented glow between clusters"]
+  model_comparison:               # 10b_segqc_model_comparison.py (cellpose env; one short GPU process)
+    frames:                        # [chosen] [dataset, well, field, timepoint]: GFP/RFP x early/late, incl. FP wells (brightest RFP bleed-through into BF)
+      - ["GFP", "B1", 1, 5]
+      - ["GFP", "B1", 1, 80]
+      - ["GFP", "B18", 5, 80]
+      - ["RFP", "C1", 1, 5]
+      - ["RFP", "C1", 1, 95]
+      - ["RFP", "C18", 1, 95]
+    custom_flow_threshold: 0.1     # [original CLI setting] flow_threshold of the original SC_100 Cellpose CLI run
+    custom_cellprob_threshold: 0.0 # [original CLI setting]
+    custom_diameters: [30, null]   # [comparison setting] 30 px (rescale 1.0) and None (-> model diam_labels 57.5 px -> image rescaled 30/57.5 = 0.52)
+    sensitivity_flow_thresholds: [0.4]  # [chosen] extra SC_100 run at d=30 with cellpose's default flow_threshold, to test whether the failure is the model or the strict 0.1 threshold
+    sensitivity_diameters: [15]    # [chosen] extra SC_100 run (original CLI flow/cellprob) at d=15 -> image upscaled 2x (cells ~28 -> ~57 px = SC_100 diam_labels):
+                                   #  tests whether SC_100 was trained on unbinned images without rescaling (pure scale mismatch)
+    batch_size: 4                 # [chosen] small batch keeps MPS memory low while the pilot segmentation job shares the GPU
+
+# ---------------------------------------------------------------------
+# analysis: shared definitions for 05-09 (scripts/analysis_common.py; spec §5). [chosen] unless noted.
+# ---------------------------------------------------------------------
+analysis:
+  time_bin_h: 1.0                  # summaries per 1-h bin (4 frames at 15 min) -> enough cells per bin, smooths frame noise
+  log10_floor_counts: 1.0          # mean_bc is clipped at 1 count before log10 (non-expressing cells ~0 +- noise)
+  expressing_quantile: 0.99        # "expressing" = mean_bc > 99th pct of analysis-grade Vector cells (same dataset & time bin):
+                                   #  <= 1 % of autofluorescence-only cells pass -> control-based detection threshold
+  min_cells_per_bin: 50            # any control-based quantile needs >= 50 cells, else neighbouring/pooled bin is used
+  expr_bin_log10_min: 0.0          # expression bins (log10 background-corrected counts) for expression-matched thresholds
+  expr_bin_log10_max: 5.0
+  expr_bin_log10_width: 0.25       #  0.25 log10 = 1.78-fold; FP control spans ~1-4 log10 units
+  aggregation_like_quantile: 0.99  # aggregation_like = aggregation_index > 99th pct of expressing FP-control cells at matched expression
+  heterogeneity_quantile: 0.95     # heterogeneity onset: cv / top5_fraction > 95th pct of FP control at matched expression
+  morphology_quantile: 0.95        # morphology onset: area_um2 / aspect_ratio > 95th pct of Vector cells in the same time bin
+  persistence_k: 2                 # a state "starts" at the first frame where it holds in >= 2 of 3 consecutive frames
+  persistence_w: 3                 #  (rejects single-frame segmentation/noise blips; 30-45 min at 15-min sampling)
+  min_track_frames: 8              # track-level slopes / AUC / onsets only for tracks >= 8 frames (2 h) inside the window
+  elongated_aspect_ratio: 1.5      # [lab's Poly10 manuscript, Fig. S24/S25] elongation ratio >= 1.5 = morphologically abnormal
+  growth_max_confluency: 0.40      # population growth rate fitted on frames with field confluency < 0.40 (sub-confluent, exponential phase)
+  growth_min_frames: 8             #  and >= 8 such frames (2 h)
+  landmark_times_h: [4, 8, 12]     # landmark analysis: status at L, outcome over the next horizon
+  landmark_horizon_h: 4
+  xcorr_max_lag_frames: 8          # lagged cross-correlation up to +-2 h
+  xcorr_min_frames: 16             #  on tracks >= 16 frames (4 h)
+  fit_min_cells: 200               # expression-dependence fits only with >= 200 tracks spanning >= 1 log10 unit
+  fit_min_log10_span: 1.0
+  n_boot: 1000                     # field-cluster bootstrap resamples (fields within the single well)
+  bootstrap_seed: 20261001
+  max_unseg_fluor_frac_sensitivity: 0.2  # sensitivity subset: frames where < 20 % of the field's fluorescent pixels lie
+                                   #  outside masks (frame_unseg_fluor_frac). Movies/segQC show unmasked (out-of-focus / 2nd-layer)
+                                   #  cells in dense regions even inside the reliable window -> summaries could be biased.
+  bg_local_only_sensitivity: true  # repeat key summaries restricted to bg_source == "local" (25 % of pilot cells use the
+                                   #  field_shaded fallback background, concentrated in dense / bright regions; excluding them
+                                   #  from the primary analysis would bias against crowded high-expression fields)
+
+# ---------------------------------------------------------------------
+# aggregation_analysis: scripts/05_aggregation_analysis.py (spec §5.1) -> 05_aggregation/.
+# Shared definitions (analysis-grade, expressing, FP-matched thresholds, persistence, KM, bootstrap)
+# come from `analysis:` via analysis_common.py; only module-specific choices live here.
+# ---------------------------------------------------------------------
+aggregation_analysis:
+  require_complete_fields: true    # use only well-fields whose 04 sidecar says complete (restricted dev runs skipped);
+                                   #  --include-incomplete overrides (development tests only; recorded in outputs)
+  control_quantiles: [0.95, 0.99]  # FP-matched thresholds written for every proxy at these quantiles (0.99 = aggregation_like,
+                                   #  analysis.aggregation_like_quantile; 0.95 = heterogeneity onset used by 07, analysis.heterogeneity_quantile)
+  proxies:                         # continuous indices, all oriented "higher = more concentrated / punctate"
+    - aggregation_index            #  primary foci method (foci.primary_method) fraction of fluorescence in foci
+    - top5_fraction
+    - cv
+    - gini
+    - inv_entropy_norm             #  = 1 - entropy_norm (LOWER entropy = more concentrated -> inverted so the upper quantile applies)
+    - p99_over_median
+    - tophat__fraction_of_total_fluorescence_in_foci      # method variants: used when present (absent columns skipped, logged)
+    - local_ratio__fraction_of_total_fluorescence_in_foci
+    - dog__fraction_of_total_fluorescence_in_foci         #  (dog is unprefixed = aggregation_index when it is the primary)
+    - mid__fraction_of_total_fluorescence_in_foci         # secondary exposure (fl_mid) channel, primary detector
+  mid_pairs:                       # low (quant) vs mid channel pairs for the low-vs-mid Spearman (unsaturated mid only)
+    aggregation_index: mid__fraction_of_total_fluorescence_in_foci
+    top5_fraction: mid__top5_fraction
+    cv: mid__cv
+  mid_max_sat_frac: 0.0            # "unsaturated mid" = no saturated mid-channel pixel in the cell (mid__sat_frac == 0)
+  puncta_min_foci: 1               # puncta_positive = n_foci >= 1 (primary method; FP-control rate bounded by the foci study)
+  auc_min_cells_per_bin: 20        # stratified AUC (PolyX vs FP, flagged vs unflagged): a log10-expression bin (analysis bins)
+                                   #  contributes only with >= 20 cell-frames in each group; bins weighted by the PolyX/flagged count
+  auc_max_cells_per_group: 4000    # per bin & group random subsample cap (rank AUC cost; seed = analysis.bootstrap_seed)
+  auc_min_total_cells: 100         # a well's AUC is reported only if >= 100 matched cell-frames contribute
+  seg_flags:                       # flag-sensitivity checks (stratified AUC flagged vs unflagged, same well x expression bin;
+    - edge_cell                    #  base set = in-window, unsaturated, expressing cells; 0.5 = proxy insensitive to the flag)
+    - seg_qc_not_ok                #  segmentation_qc != "ok" (too_small / too_large / irregular)
+    - low_snr
+    - bg_fallback                  #  bg_source != "local" (field_shaded fallback background)
+    - unseg_high                   #  frame_unseg_fluor_frac >= analysis.max_unseg_fluor_frac_sensitivity
+  persistence_min_track_frames: 8  # lag-1 autocorrelation / ICC use tracks with >= 8 eligible frames (= analysis.min_track_frames)
+  onset_require_persistent_expression: true  # onset-eligible track: >= analysis.min_track_frames analysis-grade in-window frames
+                                   #  AND a persistent expressing state (persistence rule on is_expressing). Non-expressing frames
+                                   #  count as "not positive" (calls are defined only for expressing cells).
+  onset_entry: expression_onset    # [review fix] KM at-risk start: "expression_onset" (first persistent expressing frame; positive
+                                   #  there -> left-censored) or "track_start" (old behaviour: pre-expression time of tracks selected
+                                   #  for LATER expression is guaranteed event-free -> immortal-time bias; pilot GFP FP / RFP K 31-35 %
+                                   #  of eligible tracks start non-expressing)
+  km_report_times_h: [6, 12, 18]   # [review fix] cumulative incidence (+ field-bootstrap CI, n at risk) at these common absolute
+                                   #  times: t_end (last exit) differs between wells (pilot 7-25 h) -> cum_incidence_end not comparable
+  dependence_min_track_frames: 4   # expression dependence: one value per track = median over its analysis-grade, expressing,
+                                   #  in-window frames; tracks need >= 4 such frames (1 h)
+  dependence_window_h: null        # optional [t0, t1] (h) restriction of the per-track median window; null = whole reliable window
+  track_positive_min_frac: 0.5     # a track is puncta_positive (logistic fit) if >= 50 % of its eligible frames are puncta_positive
+  fit_x_span_quantiles: [0.025, 0.975]  # log10-expression span tested against analysis.fit_min_log10_span (robust to outliers)
+  segmented_bp_quantiles: [0.1, 0.9]    # breakpoint grid for the 1-breakpoint segmented regression (between these x quantiles)
+  segmented_bp_grid_n: 41
+  fit_n_boot: 300                  # field-bootstrap resamples for x50 / correlation CIs (fits are slower than summaries)
+  dep_bin_min_tracks: 5            # binned P(puncta_positive | log10 expression): bins with < 5 tracks reported but flagged
+  fit_min_class_tracks: 10         # logistic (x50) fitted only with >= 10 puncta-positive AND >= 10 negative tracks
+                                   #  (pilot: 2 positive tracks gave a spurious x50 with a degenerate bootstrap CI)
+  std_min_expected_events: 5       # [review fix] expression-standardised puncta ratio (observed / FP-expected at matched log10 bin)
+                                   #  only when >= 5 positive cell-frames are expected (Vector: expected ~0 -> ratio 25000, meaningless)
+
+# ---------------------------------------------------------------------
+# morphology_analysis: scripts/06_morphology_analysis.py (spec §5.2) -> 06_morphology/.
+# Shared definitions (analysis-grade, expressing, time bins, persistence/onset, bootstrap, slope) come from
+# `analysis:` via analysis_common.py (elongated_aspect_ratio, growth_max_confluency, growth_min_frames,
+# min_track_frames, morphology_quantile); tracking.division_* filter the bud/split candidates.
+# Pilot wells/fields = segqc.pilot_wells / segqc.pilot_fields (--pilot).
+# ---------------------------------------------------------------------
+morphology_analysis:
+  require_complete_fields: true    # feature-based parts use only well-fields whose 04 sidecar says complete (not restricted);
+                                   #  --include-incomplete overrides (development tests only; recorded in outputs as fields_complete)
+  metrics: [area_um2, circularity, aspect_ratio, eccentricity, solidity]
+  onset_metrics: [area_um2, aspect_ratio]   # morphological onset: value > analysis.morphology_quantile of Vector cells, same bin
+  time_course_min_cells: 20        # time-bin rows with < 20 cell-frames are written but flagged low_n (not used for summaries)
+  sensitivity_subsets: true        # time course also for: unseg_ok (frame_unseg_fluor_frac <= analysis.max_unseg_fluor_frac_
+                                   #  sensitivity) and incl_outside_window (segmentation_qc ok & unsaturated, window ignored)
+  expressing_track_min_frac: 0.5   # track-dynamics subset "expressing_tracks" = >= 50 % of the track's analysis-grade frames expressing
+  # --- population growth (counts from 02 seg log / 04 frame QC; independent of feature completeness) ---
+  growth_count: "non_edge"         # "non_edge" = 04 frame QC n_cells - n_edge (spec §5.2) when it covers every fitted frame of the
+                                   #  field, else fallback "all_objects" (02 seg log n_cells; recorded in count_source)
+  growth_require_reliable_window: true  # fit frames = usable frames before the first frame with confluency >= growth_max_confluency
+                                   #  (latched) AND inside the 10_qc reliable segmentation window (unknown -> confluency < qc.confluency_flag)
+  growth_min_objects: 20           # fields whose median fitted count is < 20 objects are not fitted (debris-only / nearly empty)
+  growth_common_window_h: [0.0, 6.0]  # also fit only the fit frames within 0-6 h (same period for all wells; pilot: growth slows
+                                   #  after ~4-6 h and slow wells stay sub-confluent longer -> whole-window rates are not comparable)
+  sliding_window_h: 2.0            # growth rate vs time: log2(count) OLS slope in 2-h windows (8 frames) ...
+  sliding_step_frames: 2           #  ... every 2 frames (30 min)
+  sliding_min_frac_frames: 0.75    #  window needs >= 75 % of its nominal frames (usable, count > 0)
+  # --- candidate budding / division events (03_tracking events; parent assignment is a candidate) ---
+  division_event_types: ["bud", "split"]
+  division_require_reliable_window: true   # events and cell-hours counted inside the reliable segmentation window only
+  division_long_track_frames: 16   # "long" mother track = >= 16 in-window frames (4 h ~ 2 budding cycles): fraction with >= 1 event
+  division_short_interval_h: 0.5   # inter-event intervals < 0.5 h reported separately (fraction): mostly segmentation flicker
+
+# ---------------------------------------------------------------------
+# timeseries_analysis: scripts/07_time_series_analysis.py (spec §5.3) -> 07_summary/.
+# Shared definitions (analysis-grade, expressing, time bins, persistence/onset, KM, slope/AUC, bootstrap) come from
+# `analysis:` via analysis_common.py; per-cell calls (puncta_positive, aggregation_like, is_expressing) from 05 call files;
+# morphology onsets / thresholds, growth and candidate-event filters from 06 (tracking.division_*, morphology_analysis.*).
+# ---------------------------------------------------------------------
+timeseries_analysis:
+  require_complete_fields: true    # only well-fields whose 04 sidecar says complete (and that have a 05 call file); --include-incomplete overrides
+  track_metrics: [mean_bc, integrated_bc, area_um2, aggregation_index, n_foci, circularity, aspect_ratio, cv]
+  expressing_only_metrics: [aggregation_index, n_foci, cv]   # per-track stats of these use call-eligible (analysis-grade AND
+                                   #  expressing) frames only: foci / heterogeneity indices of non-expressing cells are noise
+                                   #  (spec 5.0); the other metrics use all analysis-grade frames of the track
+  heterogeneity_proxies: [cv, top5_fraction]   # heterogeneity state = cv OR top5_fraction > FP-matched analysis.heterogeneity_quantile
+                                   #  (05 fp_thresholds.csv), in expressing cells only
+  ordering_events: [expression, heterogeneity, puncta, morphology]   # chain tested: expression <= heterogeneity <= puncta <= morphology
+  ordering_extra_events: [aggregation_like]   # also onset-timed and paired with the chain events (not part of the chain)
+                                   #  [review] at-risk start of heterogeneity / puncta / aggregation_like onsets follows
+                                   #  aggregation_analysis.onset_entry (expression onset: positive there -> left-censored, = 05);
+                                   #  expression / morphology onsets start at the track's first analysis-grade frame
+  morph_onset_criterion: morph_any # 06 morph_onsets criterion (area_um2 OR aspect_ratio > Vector p95, same time bin)
+  xcorr_pairs: [[log10_mean_bc, aggregation_index], [log10_mean_bc, cv]]   # first differences on the frame grid, call-eligible frames
+  xcorr_min_pairs: 8               # a track's correlation at a lag needs >= 8 finite difference pairs with non-zero variance
+  landmark_tolerance_h: 0.2        # a track is "present at L" with a call-eligible frame within +-0.2 h of L (nearest frame at 15-min
+                                   #  sampling); outcome frame = analysis-grade frame nearest L + H within the same tolerance
+  landmark_status_endpoints: [aggregation_like, puncta]  # status at L = persistent onset (event / already positive) at or before L
+  landmark_matched_bin_log10: 0.25 # expression-matched difference: negative-group outcomes re-weighted to the positive group's
+                                   #  log10(mean_bc at L) distribution in bins of this width (expression confounds both)
+  min_cells_per_time_bin: 20       # time-bin rows with fewer cell-frames are written but flagged low_n and not used in AUC / windows
+  summary_metrics: [mean_bc, integrated_bc, aggregation_index, top5_fraction, cv, area_um2, circularity, aspect_ratio]
+  fluor_metrics: [mean_bc, integrated_bc, aggregation_index, top5_fraction, cv]   # summarised over expressing (call-eligible) cells
+                                   #  for PolyX/FP wells; Vector wells over all analysis-grade cells (autofluorescence reference)
+  sensitivity_subsets: [unseg_ok]  # sample_time_summary also for frame_unseg_fluor_frac <= analysis.max_unseg_fluor_frac_sensitivity
+  late_window_h: 4.0               # late-window burden = last 4 h of the period covered by BOTH the sample and its reference control
+                                   #  (FP for aggregation, Vector for morphology): reliable windows differ between wells (pilot 7-25 h)
+  burden_fixed_window_h: [0.0, 8.0]  # aggregation burden also as AUC over this common absolute window (NaN + flag if not covered)
+  heterogeneity_n_boot: 200        # field-bootstrap resamples for the heterogeneity table (pooled recomputation, slower)
+  concordance_min_n: 5             # GFP-RFP Spearman across PolyX: p-value reported only with >= 5 shared PolyX (rho always written)
+
+# ---------------------------------------------------------------------
+# movies: QC / representative movies (scripts/09_make_movies.py, spec §5.4). DISPLAY ONLY:
+# nothing here changes any measurement. Selections: 09_movies/movie_selection.csv (data-driven,
+# written by a later analysis step) or, if absent, `default_selection` below.
+# ---------------------------------------------------------------------
+movies:
+  crop_size_px: 360                # default crop edge (native px; 360 px = 68 um), used when the selection has no crop_size
+  panel_scale: 2                   # nearest-neighbour upscaling of each panel for display (outlines/text drawn at display res)
+  fps: 7                           # 15-min frames -> 1 s of movie = 1.75 h
+  codec: "libx264"                 # H.264
+  pix_fmt: "yuv420p"               # widest player compatibility (QuickTime / PowerPoint / browsers)
+  crf: 18                          # x264 constant-rate factor (lower = better quality/larger file; 18 ~ visually lossless)
+  preset: "medium"                 # x264 speed/size trade-off
+  # --- display range (fixed per movie, NOT per-frame autoscale, so intensity changes over time are visible) ---
+  fl_percentiles: [0.5, 99.9]      # fl_low display range = these percentiles of the crop pixels pooled over sampled frames
+  bf_percentiles: [0.5, 99.5]      # bright-field display range (same pooling)
+  range_sample_frames: 24          # frames (evenly spaced over the movie) pooled for the percentiles (bounded IO/RAM)
+  fl_gamma: 0.6                    # display gamma for fluorescence (< 1 lifts dim cells; 1 = linear)
+  bf_gamma: 1.0
+  # --- overlays ---
+  font_scale: 0.42                 # cv2 Hershey simplex scale for track IDs (at display resolution)
+  header_font_scale: 0.6           # header / panel-title text
+  header_height_px: 58             # header band (2 text lines) above the panels
+  title_height_px: 22              # per-panel title band
+  panel_gap_px: 6                  # gap between panels
+  outline_color_mode: "track"      # "track" = outline/ID colour hashed from track_id (identity easy to follow); "fixed"
+  outline_color: [0, 255, 255]     # RGB when mode "fixed" (and on the BF panel)
+  foci_color: [255, 0, 255]        # RGB of focus contours (drawn OUTSIDE the focus so the spot stays visible)
+  foci_contour_px: 2               # contour width in display px (1 px was hard to see at panel_scale 2)
+  scale_bar_um: 5.0                # scale bar on panel 1
+  foci_margin_px: 16               # foci.detect runs on the bbox of all cells touching the crop + this margin (not the full
+                                   #  frame) -> ~0.3 s instead of ~2 s per frame; per-cell results depend only on the cell and
+                                   #  its immediate surroundings (image noise model is re-estimated from this window)
+  foci_min_bg_pixels: 2000         # display-only field background for foci.detect = median of non-cell px farther than
+                                   #  background.ring_outer_px from any cell (whole frame); with fewer px: relax to
+                                   #  background.exclude_dilation_px, then the previous frame's value
+  # --- stills (figure A/B candidates) ---
+  n_stills: 6                      # evenly spaced timepoints per montage (panel 2 = overlays; panel 1 = raw)
+  stills_within_reliable_window: true   # space stills over the reliable segmentation window (if it has >= n_stills frames)
+  # --- default selection (used only when 09_movies/movie_selection.csv does not exist) ---
+  #  crop rule: at the MIDDLE frame of the segmentation reliable window (median reliable timepoint; all usable frames if
+  #  no window), the crop_size window (8-px grid, inside the image) containing the most cell centroids (03_tracking);
+  #  ties -> closest to the image centre. Written to 09_movies/movie_selection_default.csv (never to movie_selection.csv).
+  crop_search_step_px: 8
+  default_selection:
+    - {dataset: GFP, well: B18, field: 1, category: pilot, reason: "FP only (no Poly10X): diffuse-fluorescence control"}
+    - {dataset: GFP, well: B17, field: 1, category: pilot, reason: "Poly10K: most foci/puncta among pilot wells (06_detect_foci)"}
+    - {dataset: RFP, well: C17, field: 1, category: pilot, reason: "Poly10K (mScarlet-I): cross-reporter comparison with GFP B17"}
+    - {dataset: GFP, well: B7, field: 1, category: pilot, reason: "Poly10E: pilot PolyX well (acidic residue)"}
+    - {dataset: RFP, well: C1, field: 1, category: pilot, reason: "Poly10A (mScarlet-I): pilot PolyX well"}
+
+# ---------------------------------------------------------------------
+# figures: scripts/08_make_figures.py (spec §5.4, figures A-L) -> 08_figures/. DISPLAY ONLY: plots the 05/06/07
+# tables (and 05 call files / raw images where cell-level data are needed); no new biological definitions.
+# Uncertainty bands = field-cluster bootstrap CIs (technical) from 05/06/07; the few figure-level CIs computed here
+# (mean aggregation-index proxies, fig D) use analysis_common.field_bootstrap with analysis.bootstrap_seed.
+# ---------------------------------------------------------------------
+figures:
+  dpi: 200
+  # Display order of samples in every figure (rows / panels / points) [display choice 2026-10-02]: FP first, the 20 Poly10X
+  #  in alphabetical order of the residue X, Vector last. Empty wells ("None") are not part of the order and are not
+  #  drawn. FP / Vector appear only where they are shown as their own row / panel / point (elsewhere they stay reference
+  #  lines). analysis_common.polyx_order(cfg) returns this list when present (fallback: CSV column order + FP, Vector).
+  sample_order: ["FP", "A", "C", "D", "E", "F", "G", "H", "I", "K", "L", "M", "N", "P", "Q", "R", "S", "T", "V", "W", "Y", "Vector"]
+  # extra Fig J outputs with another row order (fig_J_heatmap_{DS}_{suffix}.png; the main fig_J keeps sample_order;
+  # same data and the same shared colour limits) [2026-10-07; FP row labelled "Δ"]
+  fig_J_panels_exclude: ["mean"]   # [display choice 2026-10-13] heatmap panels left out of EVERY Fig J version
+                                   #  (z_fl, mean, frac_puncta_positive, area_um2_median, frac_elongated); mean
+                                   #  aggregation_index stays in Fig D
+  compact: true                    # [display choice 2026-12-08] all figures: larger text, panel headers = sample name only
+                                   #  (no well id / cf-tr-f counts), short titles and legends, no explanatory notes in
+                                   #  the figures (everything stays in figure_captions.md)
+  compact_font_scale: 1.45         # font-size factor of the compact display
+  fig_J_compact: true             # [display choice 2026-12-08] larger text; no explanatory notes / colour-bar notes in
+                                   #  the figure (short legend only; full definitions stay in figure_captions.md)
+  fig_J_panel_width_in: 3.3       # [display choice 2026-10-14] inches per Fig J heatmap panel (was 2.3)
+  fig_J_alt_orders:
+    - suffix: customorder
+      order: ["S", "N", "E", "Q", "T", "FP", "D", "A", "H", "G", "P", "K", "C", "R", "M", "V", "F", "I", "Y", "L", "W"]
+      labels: {FP: "Δ"}
+      exclude: ["Vector"]          # Vector row left out (display choice 2026-10-07)
+      residue_labels: true         # row labels = residue letter only, no "Poly10"
+      plain_title: true            # title without "Poly10X"
+    - suffix: relabel              # [display choice 2026-10-08] main row order (no `order` = sample_order), symbol labels
+      labels: {FP: "Δ", Vector: "φ"}
+      residue_labels: true
+      plain_title: true
+  panel_cols: 5                    # small multiples (C-G): PolyX panels per row
+  panel_cols_with_fp: 7            # H, I: FP panel + 20 PolyX = 21 panels -> 3 rows x 7 columns
+  min_fields_solid: 3              # display only: time bins with fewer contributing fields are drawn thin with open
+                                   #  markers (C-G) or marked with a dot (J) - fewer fields = less reliable bins
+  # display switches [display choice 2026-10-07: few-field marking, hatched window band and grid switched off]
+  mark_few_field_bins: false       # true = draw bins with < min_fields_solid fields thin + open circles (J: dot)
+  show_window_span: false          # true = hatched band between the first and the last field's window end
+  show_grid: false                 # true = light-grey grid lines in all plots
+  time_series_subset: primary      # 07 sample_time_summary subset plotted (unseg_ok = sensitivity subset, not plotted)
+  drop_low_n: true                 # time bins flagged low_n / low_n_fluor (< 20 cells) are not drawn
+  fluor_floor_counts: 1.0          # mean_bc display floor on log axes (= analysis.log10_floor_counts; Vector ~0 +- noise)
+  reference_samples: [FP, Vector]  # drawn in every PolyX panel as reference lines
+  # --- A: time-lapse montage (raw fl_low, NOT background-corrected; display only) ---
+  montage_n_timepoints: 6          # evenly spaced over [0, max reliable-window end of the dataset's samples]
+  montage_crop_px: 240             # native px (240 px = 45.6 um); crop = 09 auto-crop rule (most centroids, mid-window frame)
+  montage_field_preference: [1, 5] # first available field of this list (else lowest field present)
+  montage_percentiles: [0.5, 99.8] # ONE display range per dataset: percentiles of all montage crop pixels pooled
+  montage_gamma: 0.5               # display gamma (< 1 lifts dim cells; stated in the caption)
+  montage_include_none: false      # empty wells (None) are not part of figures.sample_order -> no None row [2026-10-02]
+  scale_bar_um: 10.0
+  # --- B: segmentation + tracking overlay ---
+  overlay_n_frames: 4              # consecutive usable frames centred on the middle of the reliable window
+  overlay_crop_px: 150
+  overlay_sample: auto             # "auto" = PolyX with the highest late_frac_puncta_positive_rel_fp in the dataset; or a sample name
+  # --- D: aggregation-index proxies (means; medians are 0 because most cells have no detected focus) ---
+  agg_index_cols: [aggregation_index, tophat__fraction_of_total_fluorescence_in_foci]   # primary (dog) + 05 provisional best proxy
+  fig_n_boot: 200                  # field-bootstrap resamples for the figure-level mean CIs (seed analysis.bootstrap_seed)
+  # --- H: single-cell scatter ---
+  scatter_max_points: 20000        # random subsample (seeded) of call-eligible cell-frames per sample for the hexbin
+  hexbin_gridsize: 45
+  index_asinh_scale: 0.01          # H y axis display transform asinh(index / 0.01): most cells have index 0 (no focus), the
+                                   #  foci-positive tail spans 0.01-0.3 -> linear near 0, log-like above (display only)
+  binned_min_cells: 20             # binned median (all call-eligible cell-frames, analysis expression bins) drawn if >= 20 cells
+  # --- I: onset ---
+  onset_hist_bin_h: 1.0
+  # --- K: trajectories ---
+  traj_max_samples: 6              # PolyX with the highest KM puncta cumulative incidence at 6 h (+ FP control)
+  traj_n_onset_tracks: 2           # per sample: tracks with an OBSERVED persistent puncta onset ...
+  traj_n_long_tracks: 1            #  ... + never-positive long tracks (right-censored) for comparison
+  traj_min_frames: 32              # track length >= 32 frames (8 h); relaxed to analysis.min_track_frames if none qualify
+  # --- L: summary ---
+  burden_x: agg_burden_mean_frac   # 07 sample_summary: time-averaged fraction aggregation-like (own window)
+  burden_y: late_frac_elongated_rel_vector   # late-window fraction elongated relative to Vector
+  burden_colour: growth_rate_rel_vector      # growth rate relative to Vector (06)
+  concordance_metrics: [agg_burden_mean_frac, late_frac_puncta_positive_rel_fp, late_frac_elongated_rel_vector, growth_rate_rel_vector]
+  # --- movie selection for 09 (written only with --write-movie-selection on full, non-pilot data) ---
+  movie_selection_min_polyx: 15    # "full data" = >= 15 PolyX with sample_summary rows in each dataset; else a preview
+                                   #  is written to 08_figures/movie_selection_preview.csv (never to 09_movies)
+  movie_min_frac_expressing: 0.5   # candidates need >= 50 % expressing analysis-grade cell-frames (05 well_summary)
+  movie_gradual_min_cum_incidence: 0.1   # gradual_puncta: KM puncta cumulative incidence at end >= 0.1 ...
+                                   #  ... and the latest median observed onset time (gradual appearance, not left-censored)

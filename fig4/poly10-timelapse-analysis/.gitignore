@@ -1,0 +1,56 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.ipynb_checkpoints/
+.venv/
+venv/
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
+
+# Data and analysis outputs (never commit raw images or results)
+data/
+raw_data/
+outputs/
+output/
+logs/
+00_inventory/
+01_preprocessing/
+02_segmentation/
+03_tracking/
+04_single_cell_features/
+05_aggregation/
+06_morphology/
+07_summary/
+08_figures/
+09_movies/
+10_qc/
+*.parquet
+*.tif
+*.tiff
+*.npy
+*.npz
+*.pkl
+*.png
+*.jpg
+*.pdf
+*.mp4
+*.log
+*.tmp
+
+# Tables, sample sheet (Poly10_Video.csv), Harmony metadata (Index.idx.xml) and blind-annotation
+# material (annotator label files, sheets, hidden keys): never commit
+*.csv
+*.xml
+labels_annotator_*.csv
+hidden/
+annotation_sheets/
+
+# Output tree created when a script runs with the unedited placeholder paths of config/config.yaml
+path/
+
+# Local configuration copies (keep config/config.yaml with placeholders in git)
+config/*.local.yaml
