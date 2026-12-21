@@ -1,0 +1,23 @@
+variant,group,n,rho,p,rho_min,rho_max,share_p_below_005
+main (FRAP cells),EGFP,16,0.29412,0.26854,,,
+main (FRAP cells),PolyE,15,-0.51429,0.051297,,,
+without flagged movies,EGFP,15,0.36786,0.17934,,,
+without flagged movies,PolyE,12,-0.55245,0.066947,,,
+without PolyE_0002 and PolyE_0003 (the two lowest-density PolyE foci),EGFP,16,0.29412,0.26854,,,
+without PolyE_0002 and PolyE_0003 (the two lowest-density PolyE foci),PolyE,13,-0.25275,0.40958,,,
+all cells (incl. 4 with bleach depth < 50 %),EGFP,20,0.066165,0.78546,,,
+all cells (incl. 4 with bleach depth < 50 %),PolyE,15,-0.51429,0.051297,,,
+"spot trace alone, no whole-cell normalisation (uncorrected R30)",EGFP,16,0.020588,0.94325,,,
+"spot trace alone, no whole-cell normalisation (uncorrected R30)",PolyE,15,-0.30357,0.26469,,,
+normalised to the unbleached other cells instead of the bleached cell,EGFP,15,-0.071429,0.80901,,,
+normalised to the unbleached other cells instead of the bleached cell,PolyE,15,-0.35357,0.20114,,,
+core density instead of density,EGFP,16,0.18235,0.50052,,,
+core density instead of density,PolyE,15,-0.375,0.16694,,,
+plateau of the single-exponential fit instead of R30,EGFP,16,0.28529,0.28139,,,
+plateau of the single-exponential fit instead of R30,PolyE,15,-0.43571,0.10434,,,
+Kendall tau instead of Spearman rho (scipy P),EGFP,16,0.21667,0.26505,,,
+Kendall tau instead of Spearman rho (scipy P),PolyE,15,-0.37143,0.058996,,,
+leave one cell out: rho range (most influential: EGFP_0019),EGFP,15,,,0.15714,0.41786,
+leave two cells out: rho range and share of pairs with P < 0.05 (scipy P),EGFP,14,,,0.0021978,0.52527,0
+leave one cell out: rho range (most influential: PolyE_0004),PolyE,14,,,-0.65714,-0.4022,
+leave two cells out: rho range and share of pairs with P < 0.05 (scipy P),PolyE,13,,,-0.83516,-0.25275,0.28571

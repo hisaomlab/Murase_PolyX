@@ -1,0 +1,3 @@
+covariate,n,PolyE_factor,ci_low,ci_high,p,covariate_slope,covariate_slope_se,intercept
+cyto_level,31,0.796746,0.67685,0.937879,0.00803519,0.572302,0.0805786,3.24591
+cell_level,31,0.836613,0.701391,0.997905,0.0475126,0.787136,0.11499,2.05665

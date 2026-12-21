@@ -1,0 +1,11 @@
+group,controlling_for,n,partial_rho,p
+EGFP,cyto_level,16,0.017224,0.95142
+EGFP,gfp_level,16,0.37395,0.16972
+EGFP,area_um2,16,0.19907,0.47691
+EGFP,bleach_depth,16,0.29757,0.28141
+EGFP,slide_min,16,0.60427,0.017037
+PolyE,cyto_level,15,-0.56694,0.034503
+PolyE,gfp_level,15,-0.47413,0.086745
+PolyE,area_um2,15,-0.44855,0.10768
+PolyE,bleach_depth,15,-0.42458,0.13023
+PolyE,slide_min,15,-0.49165,0.074169

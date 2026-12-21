@@ -1,0 +1,5 @@
+term,coef,se_hc3,ci_low,ci_high,p
+"intercept (EGFP, mean log density)",24.936,7.2922,9.9734,39.898,0.0020078
+PolyE,-13.183,7.9464,-29.487,3.1219,0.1087
+z log density (EGFP slope),4.9126,7.4367,-10.346,20.172,0.51447
+PolyE x z log density,-11.716,8.504,-29.164,5.7333,0.17963

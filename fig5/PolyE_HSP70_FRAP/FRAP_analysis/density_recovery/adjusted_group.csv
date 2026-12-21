@@ -1,0 +1,13 @@
+estimate,PolyE_minus_EGFP_R30,ci_low,ci_high,p,median_difference,p_mannwhitney
+"mean difference, unadjusted",-11.665,-22.336,-0.99303,0.033245,,
+"mean difference, adjusted for log density",-13.243,-26.93,0.44472,0.05739,,
+"mean difference, adjusted for log core density",-13.531,-25.46,-1.6014,0.027643,,
+"mean difference, adjusted for log cytosol",-10.032,-24.973,4.9079,0.17988,,
+"mean difference, adjusted for enrichment",-11.59,-22.622,-0.55875,0.040152,,
+"mean difference, adjusted for bleach depth",-11.983,-23.081,-0.88597,0.035301,,
+"mean difference, adjusted for minutes after the first movie of the slide",-18.2,-26.246,-10.155,7.5441e-05,,
+"mean difference, adjusted for clock time (min; the strains do not overlap in time)",9.1523,-19.483,37.788,0.51801,,
+interaction model: difference at the PolyE median density (272 a.u.),-6.16,-30.122,17.802,0.60217,,
+interaction model: difference at the EGFP median density (453 a.u.),-20.847,-34.228,-7.4673,0.0035266,,
+part of the difference implied by density under a shared slope (-2.0 points per doubling x -0.78 doublings),1.5781,-8.568,11.724,0.75239,,
+"cells with density 229-490 a.u. only (EGFP n = 8, PolyE n = 9; median density 373 vs 293)",-10.961,-25.93,4.0078,0.13942,-10.692,0.16717
